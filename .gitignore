@@ -1,21 +1,34 @@
+# ── Dependencies ──────────────────────────────────────────────────────
 node_modules/
+
+# ── Build output ──────────────────────────────────────────────────────
 android/.gradle/
 android/build/
 android/app/build/
-android/local.properties
 android/app-native/build/
 android/app-webview/build/
 public/vidly-native.apk
-crash-logs/
-call-reports/
-.qoder/
-.evolver/
-vidly-logs/
+*.apk
 *.rej
 
-# Tool caches — never commit
+# ── Local machine only ────────────────────────────────────────────────
+android/local.properties
+
+# ── Tool and compiler caches / logs ───────────────────────────────────
 android/.kotlin/
 .kotlin/
+crash-logs/
+call-reports/
+vidly-logs/
+*.log
 
-# Build artifacts
-*.apk
+# ── Agent and editor state ────────────────────────────────────────────
+.qoder/
+.evolver/
+.idea/
+.vscode/
+
+# ── Prompt scratch files (local working material, not project source) ─
+prompts/
+*-prompt.md
+implementation_plan.md
