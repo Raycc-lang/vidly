@@ -32,15 +32,16 @@ Each one is a decision record in `decisions/`; read it before touching the area.
 9. **An offer arriving while our `setRemoteDescription(answer)` is pending is not a collision** (decisions/004 amendment). Web `peer.settingRemoteAnswer`, Android `pendingRemoteAnswers` (and the polite rollback is skipped while it's > 0). Without it every call setup can stall 10s on the watchdog.
 10. **Grace-period seats are invisible** (decisions/009). Server: `isLiveSeat` gates `joined.peers`, the username check, the cap and `watch`; ghosts are evicted oldest-first when the map is full. A signal to a non-live target gets `signal-undeliverable`, which clients treat exactly like `peer-left`. It is a nack, not a buffer — never queue for a ghost.
 11. **TURN URLs**: pass the array. Credentials come from `/turn-credentials` as a Cloudflare `{iceServers:[...]}` passthrough and must be fetched synchronously **before** `signaling.connect()`. The set already includes UDP, TCP/80 and TLS/443 fallbacks — do not prune them, the China leg needs them.
-12. **The existing peer holds its first offer until the joiner's is applied** (decisions/004, 2026-11-10 amendment; web `peer.holdOffer`, 3s fallback). Offering simultaneously forces a rollback, after which Chrome rejects the follow-up offer when a share is live with the mic off — the joiner gets no media while both sides read connected. Call setup should log **zero** `offer-ignored`; a `negotiate-failed` event in a call-report is always a bug.
+12. **The existing peer holds its first offer until the joiner's is applied** (decisions/004, 2026-11-10 amendment; web `peer.holdOffer`, 3s fallback). Offering simultaneously forces a rollback, after which Chrome rejects the follow-up offer when a share is live with the mic off — the joiner gets no media while both sides read connected. Call setup should log **zero** `offer-ignored`; a `negotiate-failed` event in a call-report is always a bug. **Android does not implement this** (it still offers immediately as the existing peer); see decisions/004 "Not done" before touching it.
+13. **Sender encoding parameters are sticky** (decisions/010). `setParameters()` writes survive transceiver reuse, so a stopped screen share leaves `scaleResolutionDownBy`/`maxFramerate`/`degradationPreference` on whatever sender it used next. Every branch in `applySenderLimitsOnce` must reset the fields it does not want, explicitly. Same record: `NativeWebRtcClient.close()` is not teardown — call `dispose()` whenever the instance is discarded (it releases the factory, EglBase, ADM and the three `SurfaceViewRenderer`s), and null the `rtc` field in the same breath.
 
 ## Code map
 
 ```
 ~/video-call/
 ├── server.js                       # Signaling server: WS relay + rooms + 180s grace,
-│                                   #   /turn-credentials, /version, /crash, /giphy proxy,
-│                                   #   static files. No DB, all state in memory.
+│                                   #   /turn-credentials, /version, /crash, /call-report,
+│                                   #   /giphy proxy, static files. No DB, all state in memory.
 ├── public/index.html               # Web client (single file). The Android client mirrors
 │                                   #   its negotiation/track-role logic — check here when
 │                                   #   behavior between platforms diverges.
@@ -49,20 +50,19 @@ Each one is a decision record in `decisions/`; read it before touching the area.
 ├── tools/negotiation-repro.mjs     # Headless Chromium harness: 7 web/server negotiation &
 │                                   #   seat scenarios against a local server.js (PASS/FAIL lines)
 ├── android/                        # Build root: cd android && ./gradlew ...
-│   ├── app-native/src/main/java/org/raycc/vidly/native/
-│   │   ├── NativeWebRtcClient.kt   # (~1350 ln) PeerConnections, Perfect Negotiation, ICE
-│   │   │                           #   restart, stuck-offer watchdog, tracks & roles,
-│   │   │                           #   DataChannels, screen capture pipeline
-│   │   ├── NativeCallActivity.kt   # (~3100 ln) All UI, audio routing, frame-health overlay,
-│   │   │                           #   chat + file transfer logic, PiP, permissions
-│   │   ├── NativeSignalingClient.kt# (~210 ln) WebSocket + reconnect backoff (1s→10s)
-│   │   ├── NativeCallService.kt    # Foreground service + WakeLock (FGS type camera/
-│   │   │                           #   mediaProjection promoted/demoted with screen share)
-│   │   ├── BeautyVideoProcessor.kt # GLES2 beauty filter + front-camera un-mirroring
-│   │   ├── CrashReporter.kt        # Uploads crashes to POST /crash
-│   │   ├── NativeIncomingCallListener.kt  # Incoming-call notification
-│   │   └── VidlyApp.kt             # Application class
-│   └── app-webview/                # Legacy WebView wrapper — unused, ignore
+│   └── app-native/src/main/java/org/raycc/vidly/native/
+│       ├── NativeWebRtcClient.kt   # (~1630 ln) PeerConnections, Perfect Negotiation, ICE
+│       │                           #   restart, stuck-offer watchdog, tracks & roles,
+│       │                           #   DataChannels, screen capture pipeline
+│       ├── NativeCallActivity.kt   # (~3200 ln) All UI, audio routing, frame-health overlay,
+│       │                           #   chat + file transfer logic, PiP, permissions
+│       ├── NativeSignalingClient.kt# (~210 ln) WebSocket + reconnect backoff (1s→10s)
+│       ├── NativeCallService.kt    # Foreground service + WakeLock (FGS type dataSync/
+│       │                           #   mediaProjection promoted/demoted with screen share)
+│       ├── BeautyVideoProcessor.kt # GLES2 beauty filter + front-camera un-mirroring
+│       ├── CrashReporter.kt        # Uploads crashes to POST /crash
+│       ├── NativeIncomingCallListener.kt  # Incoming-call notification (WS watch)
+│       └── VidlyApp.kt             # Application class
 ```
 
 ## Build, install, debug
@@ -120,7 +120,7 @@ The motion numbers come from one prod call (bandwidth estimate ≈ 2.4 Mbps on R
 
 - File transfers hold the whole file in RAM on both ends — no streaming to disk yet.
 - Pre-Android-12 Bluetooth audio is broken (no `startBluetoothSco`; A2DP mis-selected).
-- `/turn-credentials` is unauthenticated (anyone can mint TURN creds, i.e. burn the shared 1 TB/month Cloudflare allowance).
+- `/turn-credentials` is unauthenticated (per-IP rate-limited, but still reachable without login).
 - Call setup pays one extra negotiation round (≈ one RTT) because the polite peer's placeholder `addTransceiver('audio')` can't be reused — deliberately deferred (decisions/004).
 - The automated harness covers the web client + server only; Android negotiation changes still need manual scenarios 7 and 10.
 - A relayed 1:1 call costs roughly 2× the media bitrate for the whole duration — check `call-reports/` sample `path` values before assuming direct P2P is happening.
