@@ -954,10 +954,10 @@ function createClientId() {
 
 function getClientId() {
     if (clientId) return clientId;
-    clientId = localStorage.getItem('vidly-client-id');
+    try { clientId = localStorage.getItem('vidly-client-id'); } catch {}
     if (!clientId) {
         clientId = createClientId();
-        localStorage.setItem('vidly-client-id', clientId);
+        try { localStorage.setItem('vidly-client-id', clientId); } catch {}
     }
     return clientId;
 }
@@ -999,13 +999,15 @@ const REPORT_UPLOAD_INTERVAL_MS = 60000;
 const callEvents = [];
 const callSamples = [];
 let statsTimer = null;
+let statsBusy = false;
 let callReportSent = false;
 // Periodic upload cursors: how many events/samples were ever recorded, and how
 // many of those the server already has.
-const sessionStart = new Date().toISOString();
+let sessionStart = new Date().toISOString();
 let callEventsTotal = 0, callSamplesTotal = 0;
 let uploadedEvents = 0, uploadedSamples = 0;
 let uploadSeq = 0, uploadTimer = null, uploadBusy = false;
+const textEncoder = new TextEncoder();
 
 function logEvent(type, data) {
     callEvents.push(Object.assign({ t: Date.now(), type }, data));
@@ -1049,9 +1051,12 @@ async function samplePeerStats(peer) {
         if (typeof pair.availableOutgoingBitrate === 'number') out.outKbpsAvail = Math.round(pair.availableOutgoingBitrate / 1000);
     }
 
+    const nowMs = Date.now();
+    const dtMs = prev._ts ? Math.max(100, nowMs - prev._ts) : STATS_INTERVAL_MS;
+    prev._ts = nowMs;
     const kbps = (id, bytes) => {
         const d = statsDelta(prev, id, 'bytes', bytes);
-        return d === undefined ? undefined : Math.round(d * 8 / STATS_INTERVAL_MS);
+        return d === undefined ? undefined : Math.round(d * 8 / dtMs);
     };
     const res = (s) => s.frameWidth ? s.frameWidth + 'x' + s.frameHeight : undefined;
     const codec = (s) => byId.get(s.codecId)?.mimeType;
@@ -1098,16 +1103,21 @@ function micTrackState() {
 function startStatsSampler() {
     if (statsTimer) return;
     statsTimer = setInterval(async () => {
-        if (!peers.size) return;
-        const sample = {
-            t: Date.now(),
-            vis: document.visibilityState,
-            mic: micTrackState(),
-            peers: await Promise.all(Array.from(peers.values(), samplePeerStats))
-        };
-        callSamples.push(sample);
-        callSamplesTotal++;
-        if (callSamples.length > CALL_SAMPLES_MAX) callSamples.shift();
+        if (!peers.size || statsBusy) return;
+        statsBusy = true;
+        try {
+            const sample = {
+                t: Date.now(),
+                vis: document.visibilityState,
+                mic: micTrackState(),
+                peers: await Promise.all(Array.from(peers.values(), samplePeerStats))
+            };
+            callSamples.push(sample);
+            callSamplesTotal++;
+            if (callSamples.length > CALL_SAMPLES_MAX) callSamples.shift();
+        } finally {
+            statsBusy = false;
+        }
     }, STATS_INTERVAL_MS);
     uploadTimer = setInterval(uploadReportChunk, REPORT_UPLOAD_INTERVAL_MS);
 }
@@ -1151,6 +1161,9 @@ async function uploadReportChunk() {
             uploadedEvents = eventsTotal;
             uploadedSamples = samplesTotal;
             uploadSeq++;
+        } else if (r.status === 413) {
+            // Session log hit server cap — stop periodic uploads for this session.
+            if (uploadTimer) { clearInterval(uploadTimer); uploadTimer = null; }
         }
     } catch {} finally {
         uploadBusy = false;
@@ -1172,7 +1185,7 @@ function sendCallReport(reason, { keepalive = false } = {}) {
     let body = JSON.stringify(report);
     if (keepalive) {
         // Drop the oldest data until the body fits the keepalive limit.
-        const size = () => new TextEncoder().encode(body).length;
+        const size = () => textEncoder.encode(body).length;
         while (size() > REPORT_KEEPALIVE_MAX && (report.samples.length || report.events.length)) {
             const list = report.samples.length ? report.samples : report.events;
             list.splice(0, Math.ceil(list.length / 4));
@@ -1230,16 +1243,20 @@ function releaseRemoteAudioEl(el) {
 
 // Must run synchronously inside a user gesture to count as an unlock.
 function primeRemoteAudio() {
-    while (audioPool.length < AUDIO_POOL_SIZE) audioPool.push(createRemoteAudioEl());
+    while (remoteAudioHolder.children.length < AUDIO_POOL_SIZE) audioPool.push(createRemoteAudioEl());
     for (const el of audioPool) {
+        if (el.dataset.unlocked === '1') continue;
         if (!el.srcObject) el.srcObject = new MediaStream();
-        el.play().catch(() => {});
+        el.play().then(() => { el.dataset.unlocked = '1'; }, () => {});
     }
 }
 
 function playRemoteAudio(el, why) {
     if (!el || !el.srcObject) return;
-    el.play().then(updateSoundBanner, (err) => {
+    el.play().then(() => {
+        el.dataset.unlocked = '1';
+        updateSoundBanner();
+    }, (err) => {
         if (err?.name !== 'NotAllowedError') return;
         logEvent('play-blocked', { why });
         if (call.classList.contains('active')) soundBanner.classList.add('show');
@@ -1277,6 +1294,9 @@ function onRemoteAudioPaused(el) {
 
 function onUserGesture() {
     if (!call.classList.contains('active')) return;
+    if (audioMixer?.ctx?.state === 'suspended') {
+        try { audioMixer.ctx.resume(); } catch {}
+    }
     primeRemoteAudio();
     retryRemotePlayback('gesture');
 }
@@ -1460,6 +1480,10 @@ async function applySenderLimitsOnce(peer) {
             set(params, 'degradationPreference', mode.degradation);
         } else if (kind === 'video') {
             set(enc, 'maxBitrate', CAMERA_MAX_BITRATE);
+            // Reset screen-share overrides in case Unified Plan reused a stopped screen transceiver.
+            set(enc, 'maxFramerate', undefined);
+            set(enc, 'scaleResolutionDownBy', 1);
+            set(params, 'degradationPreference', undefined);
         } else {
             set(enc, 'priority', 'high');
             set(enc, 'networkPriority', 'high');
@@ -1577,8 +1601,10 @@ function showLanding() {
 async function showCall() {
     // Ensure we have a username
     if (!myUsername) {
-        const saved = localStorage.getItem('vidly-username');
-        if (saved) myUsername = saved;
+        try {
+            const saved = localStorage.getItem('vidly-username');
+            if (saved) myUsername = saved;
+        } catch {}
     }
     if (!myUsername) {
         // No username available — redirect to landing
@@ -1588,6 +1614,7 @@ async function showCall() {
         showLanding();
         return;
     }
+    sessionStart = new Date().toISOString();
     landing.style.display = 'none';
     call.classList.add('active');
     $('roomLabel').textContent = roomId;
@@ -1628,9 +1655,11 @@ $('createBtn').onclick = () => {
     if (!name) { toast('Please enter your name', 'warn'); $('usernameInput').focus(); return; }
     primeRemoteAudio();
     myUsername = name;
-    localStorage.setItem('vidly-username', name);
     const id = randomRoomId();
-    localStorage.setItem('vidly-room', id);
+    try {
+        localStorage.setItem('vidly-username', name);
+        localStorage.setItem('vidly-room', id);
+    } catch {}
     history.pushState({}, '', '/room/' + id);
     roomId = id;
     showCall();
@@ -1639,11 +1668,13 @@ $('joinBtn').onclick = () => {
     const name = $('usernameInput').value.trim();
     if (!name) { toast('Please enter your name', 'warn'); $('usernameInput').focus(); return; }
     myUsername = name;
-    localStorage.setItem('vidly-username', name);
     const v = $('joinCode').value.trim().toLowerCase().replace(/[^a-z0-9_-]/g, '');
     if (!v) { toast('Enter a room code', 'warn'); return; }
     primeRemoteAudio();
-    localStorage.setItem('vidly-room', v);
+    try {
+        localStorage.setItem('vidly-username', name);
+        localStorage.setItem('vidly-room', v);
+    } catch {}
     history.pushState({}, '', '/room/' + v);
     roomId = v;
     showCall();
@@ -1960,8 +1991,15 @@ function stopStallMonitor() {
     document.querySelectorAll('video[data-stalled]').forEach(el => delete el.dataset.stalled);
 }
 
+let previewPending = false;
 async function previewCamera() {
+    if (previewPending) return;
+    previewPending = true;
     try {
+        if (previewStream) {
+            previewStream.getTracks().forEach(t => t.stop());
+            previewStream = null;
+        }
         // Release audio device first if micStream exists (to avoid AbortError)
         if (micStream) {
             // Drop the soon-to-be-stopped track from the mixer so it doesn't
@@ -1985,8 +2023,7 @@ async function previewCamera() {
         localVideo.srcObject = previewStream;
         localTile.style.display = '';
         updatePreviewDockVisibility();
-        localVideo.style.display = '';
-        localPlaceholder.classList.add('hidden');
+        hideLocalPlaceholder();
         previewBtns.classList.add('active');
     } catch (err) {
         console.error('[WebRTC] preview getUserMedia failed', err);
@@ -1999,6 +2036,20 @@ async function previewCamera() {
             m = 'Camera is in use by another application.';
         }
         toast(m, 'error');
+        // Restore micStream if mic was active before we released it for preview.
+        if (micEnabled && !getActiveAudioTrack()) {
+            try {
+                micStream = await navigator.mediaDevices.getUserMedia({ audio: AUDIO_CONSTRAINTS });
+                const audioTrack = micStream.getAudioTracks()[0];
+                watchLocalTrack(audioTrack);
+                publishAudioTrack(audioTrack, micStream);
+            } catch {
+                setMicButtonOff();
+                broadcastLocalMediaState();
+            }
+        }
+    } finally {
+        previewPending = false;
     }
 }
 
@@ -2062,7 +2113,14 @@ async function cancelCamera() {
         previewStream.getTracks().forEach(t => t.stop());
         previewStream = null;
     }
-    hideLocalVideoTile();
+    if (isSharing && screenStream) {
+        localVideo.srcObject = screenStream;
+        localTile.style.display = '';
+        updatePreviewDockVisibility();
+        hideLocalPlaceholder();
+    } else {
+        hideLocalVideoTile();
+    }
 
     // previewCamera() stopped the audio-only micStream to free the mic device.
     // If the mic was on before previewing, re-acquire it so peers keep hearing us.
@@ -2128,7 +2186,15 @@ $('switchCamBtn').onclick = async () => {
         startRight = vp.w - rect.right;
         startBottom = vp.h - rect.bottom;
         previewDock.classList.add('dragging');
-        if (e.type === 'touchstart') e.preventDefault();
+        if (e.type === 'touchstart') {
+            e.preventDefault();
+            document.addEventListener('touchmove', onPointerMove, { passive: false });
+            document.addEventListener('touchend', onPointerUp);
+            document.addEventListener('touchcancel', onPointerUp);
+        } else {
+            document.addEventListener('mousemove', onPointerMove);
+            document.addEventListener('mouseup', onPointerUp);
+        }
     }
 
     function onPointerMove(e) {
@@ -2150,14 +2216,21 @@ $('switchCamBtn').onclick = async () => {
         if (e.type === 'touchmove') e.preventDefault();
     }
 
-    function onPointerUp(e) {
+    function onPointerUp() {
         if (!isDragging) return;
         isDragging = false;
+        document.removeEventListener('mousemove', onPointerMove);
+        document.removeEventListener('mouseup', onPointerUp);
+        document.removeEventListener('touchmove', onPointerMove);
+        document.removeEventListener('touchend', onPointerUp);
+        document.removeEventListener('touchcancel', onPointerUp);
         previewDock.classList.remove('dragging');
         // Save position to sessionStorage
         if (hasMoved) {
-            sessionStorage.setItem('vidly-pip-right', previewDock.style.right);
-            sessionStorage.setItem('vidly-pip-bottom', previewDock.style.bottom);
+            try {
+                sessionStorage.setItem('vidly-pip-right', previewDock.style.right);
+                sessionStorage.setItem('vidly-pip-bottom', previewDock.style.bottom);
+            } catch {}
         }
         // Ensure tile is visible after drag — snap back if off-screen
         const vp = getViewportBounds();
@@ -2167,8 +2240,10 @@ $('switchCamBtn').onclick = async () => {
             previewDock.style.bottom = '110px';
             previewDock.style.left = 'auto';
             previewDock.style.top = 'auto';
-            sessionStorage.removeItem('vidly-pip-right');
-            sessionStorage.removeItem('vidly-pip-bottom');
+            try {
+                sessionStorage.removeItem('vidly-pip-right');
+                sessionStorage.removeItem('vidly-pip-bottom');
+            } catch {}
         }
     }
 
@@ -2177,7 +2252,7 @@ $('switchCamBtn').onclick = async () => {
     const handles = previewDock.querySelectorAll('.resize-handle');
     let isResizing = false;
     let resizeCorner = '';
-    let resizeStartX, resizeStartY, resizeStartW, resizeStartH, resizeStartRight;
+    let resizeStartX, resizeStartW, resizeStartRight;
 
     function onResizeDown(e) {
         e.stopPropagation(); // don't trigger drag
@@ -2185,21 +2260,28 @@ $('switchCamBtn').onclick = async () => {
         resizeCorner = e.target.dataset.corner;
         const pos = e.touches ? e.touches[0] : e;
         resizeStartX = pos.clientX;
-        resizeStartY = pos.clientY;
-        const rect = localTile.getBoundingClientRect();
-        resizeStartW = rect.width;
-        resizeStartH = rect.height;
-        resizeStartRight = getViewportBounds().w - rect.right;
+        const activeTile = localTile.style.display !== 'none' ? localTile : remoteCameraTile;
+        const tileRect = activeTile.getBoundingClientRect();
+        const dockRect = previewDock.getBoundingClientRect();
+        resizeStartW = tileRect.width || 200;
+        resizeStartRight = getViewportBounds().w - dockRect.right;
         localTile.style.aspectRatio = '';
         remoteCameraTile.style.aspectRatio = '';
-        if (e.type === 'touchstart') e.preventDefault();
+        if (e.type === 'touchstart') {
+            e.preventDefault();
+            document.addEventListener('touchmove', onResizeMove, { passive: false });
+            document.addEventListener('touchend', onResizeUp);
+            document.addEventListener('touchcancel', onResizeUp);
+        } else {
+            document.addEventListener('mousemove', onResizeMove);
+            document.addEventListener('mouseup', onResizeUp);
+        }
     }
 
     function onResizeMove(e) {
         if (!isResizing) return;
         const pos = e.touches ? e.touches[0] : e;
         const dx = pos.clientX - resizeStartX;
-        const dy = pos.clientY - resizeStartY;
 
         let newW;
         if (resizeCorner === 'se' || resizeCorner === 'ne') {
@@ -2215,9 +2297,10 @@ $('switchCamBtn').onclick = async () => {
         remoteCameraTile.style.width = newW + 'px';
         remoteCameraTile.style.height = newH + 'px';
 
-        // Reposition if resizing from left corners (nw/sw)
-        if (resizeCorner === 'nw' || resizeCorner === 'sw') {
-            previewDock.style.right = (resizeStartRight + (resizeStartW - newW)) + 'px';
+        // previewDock is right-anchored: growing expands left automatically, so
+        // only right-side handles (ne/se) shift `right` to keep the left edge fixed.
+        if (resizeCorner === 'ne' || resizeCorner === 'se') {
+            previewDock.style.right = Math.max(0, resizeStartRight - (newW - resizeStartW)) + 'px';
         }
 
         if (e.type === 'touchmove') e.preventDefault();
@@ -2226,61 +2309,63 @@ $('switchCamBtn').onclick = async () => {
     function onResizeUp() {
         if (!isResizing) return;
         isResizing = false;
+        document.removeEventListener('mousemove', onResizeMove);
+        document.removeEventListener('mouseup', onResizeUp);
+        document.removeEventListener('touchmove', onResizeMove);
+        document.removeEventListener('touchend', onResizeUp);
+        document.removeEventListener('touchcancel', onResizeUp);
         // Save size
-        sessionStorage.setItem('vidly-pip-w', localTile.style.width);
-        sessionStorage.setItem('vidly-pip-h', localTile.style.height);
+        try {
+            sessionStorage.setItem('vidly-pip-w', localTile.style.width);
+            sessionStorage.setItem('vidly-pip-h', localTile.style.height);
+        } catch {}
     }
 
-    // Mouse events
+    // Mouse & touch start events (move/up/cancel attached dynamically during gestures)
     localTile.addEventListener('mousedown', onPointerDown);
     remoteCameraTile.addEventListener('mousedown', onPointerDown);
-    document.addEventListener('mousemove', onPointerMove);
-    document.addEventListener('mouseup', onPointerUp);
-
-    // Touch events
     localTile.addEventListener('touchstart', onPointerDown, { passive: false });
     remoteCameraTile.addEventListener('touchstart', onPointerDown, { passive: false });
-    document.addEventListener('touchmove', onPointerMove, { passive: false });
-    document.addEventListener('touchend', onPointerUp);
 
     handles.forEach(h => {
         h.addEventListener('mousedown', onResizeDown);
         h.addEventListener('touchstart', onResizeDown, { passive: false });
     });
-    document.addEventListener('mousemove', onResizeMove);
-    document.addEventListener('touchmove', onResizeMove, { passive: false });
-    document.addEventListener('mouseup', onResizeUp);
-    document.addEventListener('touchend', onResizeUp);
 
-    // Restore saved position
-    const savedRight = sessionStorage.getItem('vidly-pip-right');
-    const savedBottom = sessionStorage.getItem('vidly-pip-bottom');
-    if (savedRight && savedBottom) {
-        previewDock.style.right = savedRight;
-        previewDock.style.bottom = savedBottom;
-    }
-
-    // Restore saved size
-    const savedW = sessionStorage.getItem('vidly-pip-w');
-    const savedH = sessionStorage.getItem('vidly-pip-h');
-    if (savedW && savedH) {
-        localTile.style.width = savedW;
-        localTile.style.height = savedH;
-        localTile.style.aspectRatio = '';
-        remoteCameraTile.style.width = savedW;
-        remoteCameraTile.style.height = savedH;
-        remoteCameraTile.style.aspectRatio = '';
-    }
+    // Restore saved position and size
+    try {
+        const savedRight = sessionStorage.getItem('vidly-pip-right');
+        const savedBottom = sessionStorage.getItem('vidly-pip-bottom');
+        if (savedRight && savedBottom) {
+            previewDock.style.right = savedRight;
+            previewDock.style.bottom = savedBottom;
+        }
+        const savedW = sessionStorage.getItem('vidly-pip-w');
+        const savedH = sessionStorage.getItem('vidly-pip-h');
+        if (savedW && savedH) {
+            localTile.style.width = savedW;
+            localTile.style.height = savedH;
+            localTile.style.aspectRatio = '';
+            remoteCameraTile.style.width = savedW;
+            remoteCameraTile.style.height = savedH;
+            remoteCameraTile.style.aspectRatio = '';
+        }
+    } catch {}
 })();
 
 // ─── WebSocket signaling ──────────────────────────────────
+let wsPongCheckTimer = null;
 function connectWebSocket() {
     const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
     if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return;
-    ws = new WebSocket(proto + '//' + location.host + '/ws');
+    if (wsReconnectTimer) { clearTimeout(wsReconnectTimer); wsReconnectTimer = null; }
+    if (wsPongCheckTimer) { clearTimeout(wsPongCheckTimer); wsPongCheckTimer = null; }
+    const sock = new WebSocket(proto + '//' + location.host + '/ws');
+    ws = sock;
     setWsDot('connecting');
 
-    ws.onopen = () => {
+    sock.onopen = () => {
+        if (ws !== sock) return;
         logEvent('ws-open');
         wsBackoff = 1000;
         lastWsMessageAt = Date.now();
@@ -2288,27 +2373,32 @@ function connectWebSocket() {
         startWsHeartbeat();
     };
 
-    ws.onmessage = (e) => {
+    sock.onmessage = (e) => {
+        if (ws !== sock) return;
         lastWsMessageAt = Date.now();
+        if (wsPongCheckTimer) { clearTimeout(wsPongCheckTimer); wsPongCheckTimer = null; }
         let msg;
         try { msg = JSON.parse(e.data); } catch { return; }
         handleSignaling(msg);
     };
 
-    ws.onclose = (e) => {
+    sock.onclose = (e) => {
+        if (ws !== sock) return;
         logEvent('ws-close', { code: e.code, hidden: document.hidden });
         setWsDot('failed');
         stopWsHeartbeat();
+        if (wsPongCheckTimer) { clearTimeout(wsPongCheckTimer); wsPongCheckTimer = null; }
         if (intentionalClose) return;
         if (wsReconnectTimer) clearTimeout(wsReconnectTimer);
         wsReconnectTimer = setTimeout(() => {
+            wsReconnectTimer = null;
             wsBackoff = Math.min(wsBackoff * 2, 10000);
-            ws = null;
+            if (ws === sock) ws = null;
             connectWebSocket();
         }, wsBackoff);
     };
 
-    ws.onerror = () => { /* close handler will retry */ };
+    sock.onerror = () => { /* close handler will retry */ };
 }
 
 function startWsHeartbeat() {
@@ -2333,7 +2423,18 @@ function checkWebSocketHealth() {
         return;
     }
     if (ws.readyState === WebSocket.OPEN && Date.now() - lastWsMessageAt > 45000) {
-        sendWs({ type: 'ping', ts: Date.now(), check: true });
+        const sock = ws;
+        const sentAt = Date.now();
+        sendWs({ type: 'ping', ts: sentAt, check: true });
+        if (!wsPongCheckTimer) {
+            wsPongCheckTimer = setTimeout(() => {
+                wsPongCheckTimer = null;
+                if (ws === sock && lastWsMessageAt < sentAt && sock.readyState === WebSocket.OPEN) {
+                    logEvent('ws-pong-timeout');
+                    try { sock.close(); } catch {}
+                }
+            }, 5000);
+        }
     }
 }
 
@@ -2357,7 +2458,6 @@ function handleSignaling(msg) {
     }
     switch (msg.type) {
         case 'pong':
-            lastWsMessageAt = Date.now();
             break;
 
         case 'welcome':
@@ -2480,6 +2580,7 @@ function ensurePeer(peerId, polite, createDC, username) {
         mediaState: null
     };
     peers.set(peerId, peer);
+    layoutGrid();
 
     videoEl.addEventListener('timeupdate', () => {
         if (peer.videoFrameTrack && typeof videoEl.requestVideoFrameCallback !== 'function') {
@@ -2492,14 +2593,18 @@ function ensurePeer(peerId, polite, createDC, username) {
     if (activeCameraTrack) {
         peer.cameraSender = pc.addTrack(activeCameraTrack, localStream || cameraStream || new MediaStream([activeCameraTrack]));
     }
+    let addedAudio = false;
     if (localStream) {
         const audioTrack = localStream.getAudioTracks()[0];
-        if (audioTrack) pc.addTrack(audioTrack, localStream);
+        if (audioTrack && audioTrack.readyState !== 'ended') {
+            pc.addTrack(audioTrack, localStream);
+            addedAudio = true;
+        }
     }
     // Also add mic-only stream if camera is off but mic is on.
-    if (micStream) {
+    if (!addedAudio && micStream) {
         for (const track of micStream.getTracks()) {
-            pc.addTrack(track, micStream);
+            if (track.readyState !== 'ended') pc.addTrack(track, micStream);
         }
     }
     if (isSharing && screenStream) {
@@ -2706,12 +2811,14 @@ async function onPeerSignal(fromId, payload) {
             } finally {
                 peer.settingRemoteAnswer = false;
             }
+            if (peers.get(fromId) !== peer) return;
             cancelOfferTimeout(peer); // negotiation is moving (decisions/003)
             peer.offerRetries = 0;
             if (desc.type === 'offer') {
                 releaseOfferHold(peer); // their offer is in; ours may follow once stable
                 preferH264(pc);
                 await pc.setLocalDescription();
+                if (peers.get(fromId) !== peer) return;
                 sendSignal(fromId, { description: pc.localDescription });
             }
         } else if (payload.candidate) {
@@ -2738,9 +2845,11 @@ async function negotiatePeer(peer, reason) {
         peer.makingOffer = true;
         preferH264(peer.pc);
         await peer.pc.setLocalDescription();
+        if (peers.get(peer.id) !== peer) return;
         sendSignal(peer.id, { description: peer.pc.localDescription });
         scheduleOfferTimeout(peer);
     } catch (err) {
+        if (peers.get(peer.id) !== peer) return;
         console.error('negotiation failed:', reason, err);
         logEvent('negotiate-failed', { peer: peer.id.slice(0, 8), reason, err: String(err && err.message || err).slice(0, 160) });
     } finally {
@@ -2908,13 +3017,38 @@ async function restartPeerIce(peer, reason) {
         peer.makingOffer = true;
         preferH264(pc);
         await pc.setLocalDescription();
+        if (peers.get(peer.id) !== peer) return;
         sendSignal(peer.id, { description: pc.localDescription });
         scheduleOfferTimeout(peer);
     } catch (e) {
+        if (peers.get(peer.id) !== peer) return;
         console.warn('[WebRTC] ICE restart negotiation failed', e);
     } finally {
         peer.makingOffer = false;
     }
+}
+
+function finalizeOutgoingIfDone(id, transfer) {
+    const done = transfer.completed.size;
+    const total = transfer.peers.size;
+    if (done + transfer.rejected.size < total) return;
+    transfer.card.bar.parentElement.style.display = 'none';
+    if (done > 0) {
+        const previewUrl = URL.createObjectURL(transfer.file);
+        objectURLs.add(previewUrl);
+        renderFilePreview(transfer.card, transfer.meta, previewUrl);
+    }
+    outgoingFiles.delete(id);
+}
+
+function abortIncomingForPeer(peer, reason = 'Transfer interrupted') {
+    for (const [fileId, transfer] of incomingFiles) {
+        if (transfer.peer !== peer) continue;
+        transfer.card.status.textContent = reason;
+        transfer.card.bar.parentElement.style.display = 'none';
+        incomingFiles.delete(fileId);
+    }
+    peer.activeIncomingFileId = null;
 }
 
 function removePeer(peerId) {
@@ -2923,8 +3057,14 @@ function removePeer(peerId) {
     cancelPeerIceRestart(peer);
     cancelOfferTimeout(peer);
     releaseOfferHold(peer);
-    for (const [fileId, transfer] of incomingFiles) {
-        if (transfer.peer === peer) incomingFiles.delete(fileId);
+    abortIncomingForPeer(peer, 'Peer disconnected');
+    for (const [id, transfer] of outgoingFiles) {
+        if (!transfer.peers.has(peer)) continue;
+        if (!transfer.completed.has(peer)) {
+            transfer.rejected.add(peer);
+            if (transfer.completed.size === 0) transfer.card.status.textContent = 'Peer disconnected';
+        }
+        finalizeOutgoingIfDone(id, transfer);
     }
     if (activeRemoteVideoPeerId === peerId) {
         activeRemoteVideoPeerId = null;
@@ -2933,6 +3073,7 @@ function removePeer(peerId) {
     if (activeRemoteCameraPeerId === peerId) clearRemoteCameraVideo(peer);
     hideStallOverlay(peer.tileEl);
     releaseRemoteAudioEl(peer.audioEl);
+    try { peer.videoEl.srcObject = null; } catch {}
     try { peer.pc.close(); } catch {}
     if (peer.tileEl && peer.tileEl.parentNode) peer.tileEl.parentNode.removeChild(peer.tileEl);
     peers.delete(peerId);
@@ -2985,7 +3126,6 @@ function createTile(peerId, username) {
     tile.appendChild(label);
 
     grid.appendChild(tile);
-    layoutGrid();
     return { tileEl: tile, videoEl: video, dot };
 }
 
@@ -3082,7 +3222,9 @@ function attachFileDataChannel(peer, dc) {
     dc.binaryType = 'arraybuffer';
     dc.bufferedAmountLowThreshold = FILE_BUFFER_LOW;
     dc.onmessage = (e) => handleFileChunk(peer, e.data);
-    dc.onclose = () => {};
+    dc.onclose = () => {
+        if (peer.fileDc === dc) abortIncomingForPeer(peer, 'Channel closed');
+    };
 }
 
 function fileId() {
@@ -3215,23 +3357,11 @@ function showPendingFile(file) {
     });
     pending.appendChild(card.el);
 
-    let previewUrl = null;
-    if (isImageFile(file)) {
-        previewUrl = URL.createObjectURL(file);
-        const img = document.createElement('img');
-        img.className = 'file-thumb';
-        img.alt = file.name;
-        img.src = previewUrl;
-        card.preview.appendChild(img);
-    }
-
     cancelBtn.onclick = () => {
-        if (previewUrl) URL.revokeObjectURL(previewUrl);
         pending.classList.remove('open');
         pending.innerHTML = '';
     };
     sendBtn.onclick = () => {
-        if (previewUrl) URL.revokeObjectURL(previewUrl);
         pending.classList.remove('open');
         pending.innerHTML = '';
         startFileOffer(file);
@@ -3274,18 +3404,24 @@ function handleFileControl(peer, msg) {
         transfer.accepted.add(peer);
         transfer.card.status.textContent = 'Sending...';
         sendFileToPeer(peer, transfer).catch(() => {
+            transfer.rejected.add(peer);
             transfer.card.status.textContent = 'Transfer failed';
+            finalizeOutgoingIfDone(msg.id, transfer);
         });
     } else if (msg.type === 'file-reject') {
         const transfer = outgoingFiles.get(msg.id);
         if (!transfer) return;
         transfer.rejected.add(peer);
         transfer.card.status.textContent = 'Declined by ' + (peer.username || 'peer');
+        finalizeOutgoingIfDone(msg.id, transfer);
     } else if (msg.type === 'file-progress') {
         const transfer = outgoingFiles.get(msg.id);
         if (!transfer) return;
         setFileProgress(transfer.card, msg.received || 0, transfer.file.size);
-        transfer.card.status.textContent = 'Sending ' + Math.round(((msg.received || 0) / transfer.file.size) * 100) + '%';
+        const pct = transfer.file.size > 0
+            ? Math.max(0, Math.min(100, Math.round(((msg.received || 0) / transfer.file.size) * 100)))
+            : 100;
+        transfer.card.status.textContent = 'Sending ' + pct + '%';
     } else if (msg.type === 'file-complete') {
         const transfer = outgoingFiles.get(msg.id);
         if (!transfer) return;
@@ -3294,13 +3430,7 @@ function handleFileControl(peer, msg) {
         const done = transfer.completed.size;
         const total = transfer.peers.size;
         transfer.card.status.textContent = done === total ? 'Sent' : 'Sent to ' + done + ' of ' + total;
-        if (done + transfer.rejected.size >= total) {
-            transfer.card.bar.parentElement.style.display = 'none';
-            const previewUrl = URL.createObjectURL(transfer.file);
-            objectURLs.add(previewUrl);
-            renderFilePreview(transfer.card, transfer.meta, previewUrl);
-            outgoingFiles.delete(msg.id);
-        }
+        finalizeOutgoingIfDone(msg.id, transfer);
     } else if (msg.type === 'file-empty') {
         completeIncomingFile(peer, msg.id);
     }
@@ -3350,22 +3480,27 @@ async function sendFileToPeer(peer, transfer) {
     const t0 = performance.now();
     let waitMs = 0;
     let readMs = 0;
-    while (offset < size) {
-        if (dc.readyState !== 'open') throw new Error('file channel is closed');
-        const readStart = performance.now();
-        const chunk = await pending;
-        readMs += performance.now() - readStart;
-        const nextOff = offset + chunk.byteLength;
-        // Kick off the next disk read BEFORE awaiting backpressure, so it overlaps.
-        pending = nextOff < size
-            ? transfer.file.slice(nextOff, Math.min(nextOff + chunkSize, size)).arrayBuffer()
-            : null;
-        const waitStart = performance.now();
-        await waitForFileBuffer(dc);
-        waitMs += performance.now() - waitStart;
-        if (dc.readyState !== 'open') throw new Error('file channel is closed');
-        dc.send(chunk);
-        offset = nextOff;
+    try {
+        while (offset < size) {
+            if (dc.readyState !== 'open') throw new Error('file channel is closed');
+            const readStart = performance.now();
+            const chunk = await pending;
+            readMs += performance.now() - readStart;
+            const nextOff = offset + chunk.byteLength;
+            // Kick off the next disk read BEFORE awaiting backpressure, so it overlaps.
+            pending = nextOff < size
+                ? transfer.file.slice(nextOff, Math.min(nextOff + chunkSize, size)).arrayBuffer()
+                : null;
+            const waitStart = performance.now();
+            await waitForFileBuffer(dc);
+            waitMs += performance.now() - waitStart;
+            if (dc.readyState !== 'open') throw new Error('file channel is closed');
+            dc.send(chunk);
+            offset = nextOff;
+        }
+    } catch (err) {
+        if (pending) pending.catch(() => {});
+        throw err;
     }
     const totalMs = performance.now() - t0;
     const mbps = (size * 8) / (totalMs * 1000); // bits/us == Mb/s
@@ -3403,7 +3538,10 @@ function handleFileChunk(peer, data) {
     transfer.chunks.push(data);
     transfer.received += data.byteLength;
     setFileProgress(transfer.card, transfer.received, transfer.meta.size);
-    transfer.card.status.textContent = 'Receiving ' + Math.round((transfer.received / transfer.meta.size) * 100) + '%';
+    const pct = transfer.meta.size > 0
+        ? Math.max(0, Math.min(100, Math.round((transfer.received / transfer.meta.size) * 100)))
+        : 100;
+    transfer.card.status.textContent = 'Receiving ' + pct + '%';
 
     const now = Date.now();
     if (now - transfer.lastProgressSent > 250 || transfer.received >= transfer.meta.size) {
@@ -3495,7 +3633,9 @@ function addMessage(kind, body, ts, senderName) {
     // Show sender name for incoming messages
     if (kind === 'other' && senderName) {
         const nameEl = document.createElement('div');
-        nameEl.className = 'meta';
+        // `sender-meta` is what updateChatCompact() reads to label the collapsed
+        // chat row; plain `.meta` is also the timestamp class, hence the split.
+        nameEl.className = 'meta sender-meta';
         nameEl.textContent = senderName;
         nameEl.style.marginBottom = '4px';
         nameEl.style.marginTop = '0';
@@ -3524,10 +3664,15 @@ function addMessage(kind, body, ts, senderName) {
 
 function applyChatEdit(originalTs, body) {
     if (!originalTs) return;
-    const el = messagesEl.querySelector('.msg[data-ts="' + originalTs + '"]');
+    const targetTs = String(originalTs);
+    let el = null;
+    for (const candidate of messagesEl.querySelectorAll('.msg[data-ts]')) {
+        if (candidate.dataset.ts === targetTs) { el = candidate; break; }
+    }
     if (el) {
         const bodyEl = el.querySelector('.msg-body');
         if (bodyEl) bodyEl.textContent = body;
+        updateChatCompact();
     }
     try {
         const arr = JSON.parse(localStorage.getItem(chatKey()) || '[]');
@@ -3542,7 +3687,7 @@ function applyChatEdit(originalTs, body) {
 function appendSenderName(el, kind, senderName) {
     if (kind !== 'other' || !senderName) return;
     const nameEl = document.createElement('div');
-    nameEl.className = 'meta';
+    nameEl.className = 'meta sender-meta';
     nameEl.textContent = senderName;
     nameEl.style.marginBottom = '4px';
     nameEl.style.marginTop = '0';
@@ -3559,7 +3704,12 @@ function appendMessageTime(el, ts) {
     el.appendChild(meta);
 }
 
+function isSafeHttpUrl(url) {
+    return typeof url === 'string' && /^https?:\/\//i.test(url.trim());
+}
+
 function addMediaMessage(kind, url, mediaKind, ts, senderName) {
+    if (!isSafeHttpUrl(url)) return;
     const el = document.createElement('div');
     el.className = 'msg media ' + kind;
     appendSenderName(el, kind, senderName);
@@ -3660,7 +3810,7 @@ function updateChatCompact() {
         const row = document.createElement('div');
         row.className = 'cc-msg';
         const sender = m.classList.contains('own') ? 'You' :
-            (m.querySelector('.meta')?.textContent || 'Peer');
+            (m.querySelector('.sender-meta')?.textContent || 'Peer');
         const body = m.classList.contains('media') ? '[media]' :
             (m.classList.contains('file') ? '[file] ' + (m.querySelector('.file-name')?.textContent || '') :
             (m.querySelector('span:not(.meta)')?.textContent || ''));
@@ -3709,6 +3859,7 @@ $('fileInput').addEventListener('change', (e) => {
 });
 
 document.addEventListener('paste', (e) => {
+    if (!call.classList.contains('active')) return;
     const items = e.clipboardData?.items;
     if (!items) return;
     for (const item of items) {
@@ -3912,13 +4063,17 @@ function initStickerPicker() {
     search.addEventListener('click', (e) => e.stopPropagation());
     grid.addEventListener('click', (e) => e.stopPropagation());
 
-    fetchGifs();
+    let loadedInitialGifs = false;
 
     $('stickerBtn').addEventListener('click', (e) => {
         e.stopPropagation();
         const isOpen = picker.classList.toggle('open');
         $('reactionPanel')?.classList.remove('open');
         if (isOpen) {
+            if (!loadedInitialGifs) {
+                loadedInitialGifs = true;
+                fetchGifs();
+            }
             positionStickerPicker();
             search.focus();
         }
@@ -3955,7 +4110,9 @@ initReactionPanel();
 initStickerPicker();
 
 // ─── Toolbar controls ─────────────────────────────────────
+let micPending = false;
 $('micBtn').onclick = async () => {
+    if (micPending) return;
     if (micEnabled) {
         // Turn mic off
         micEnabled = false;
@@ -3966,13 +4123,22 @@ $('micBtn').onclick = async () => {
             micStream.getTracks().forEach(t => t.stop());
             micStream = null;
         }
-        if (localStream) localStream.getAudioTracks().forEach(t => { t.enabled = false; });
+        if (localStream) {
+            if (!camEnabled) {
+                localStream.getAudioTracks().forEach(t => t.stop());
+            } else {
+                localStream.getAudioTracks().forEach(t => { t.enabled = false; });
+            }
+        }
         $('micBtn').classList.add('muted');
         $('micBtn').textContent = '🔇';
     } else {
         // Turn mic on — camera is off, so request audio-only stream
         if (!camEnabled) {
+            micPending = true;
             try {
+                // Stop any lingering audio track from an earlier camera session.
+                if (localStream) localStream.getAudioTracks().forEach(t => t.stop());
                 micStream = await navigator.mediaDevices.getUserMedia({ audio: AUDIO_CONSTRAINTS });
                 micEnabled = true;
                 const audioTrack = micStream.getAudioTracks()[0];
@@ -3982,6 +4148,8 @@ $('micBtn').onclick = async () => {
                 console.error('[WebRTC] mic getUserMedia failed', err);
                 toast('Could not access microphone: ' + (err.message || err.name), 'error');
                 return;
+            } finally {
+                micPending = false;
             }
         } else {
             // Camera is on — just re-enable existing audio tracks
@@ -4002,13 +4170,16 @@ $('micBtn').onclick = async () => {
 };
 function turnCameraOff() {
     camEnabled = false;
-    // Stop camera tracks; the mic track in localStream stays live if mic is on.
-    if (localStream) localStream.getVideoTracks().forEach(t => t.stop());
+    // Stop camera tracks; stop audio tracks too if mic is already off.
+    if (localStream) {
+        localStream.getVideoTracks().forEach(t => t.stop());
+        if (!micEnabled) localStream.getAudioTracks().forEach(t => t.stop());
+    }
     // Stop sending video without renegotiating.
     for (const peer of peers.values()) {
         if (peer.cameraSender) try { peer.cameraSender.replaceTrack(null); } catch {}
     }
-    hideLocalVideoTile();
+    if (!isSharing) hideLocalVideoTile();
     $('camBtn').classList.add('muted');
     $('camBtn').textContent = '📵';
     broadcastLocalMediaState();
@@ -4043,7 +4214,11 @@ for (const btn of $('sharePanel').querySelectorAll('.share-option')) {
     };
 }
 
+let screenShareBusy = false;
 async function startScreenShare(modeName) {
+    if (isSharing || screenShareBusy) return;
+    screenShareBusy = true;
+    try {
     const mode = SCREEN_MODES[modeName] ? modeName : 'detail';
     const cfg = SCREEN_MODES[mode];
     try {
@@ -4112,8 +4287,7 @@ async function startScreenShare(modeName) {
     localVideo.srcObject = screenStream;
     localTile.style.display = '';
     updatePreviewDockVisibility();
-    localVideo.style.display = '';
-    localPlaceholder.classList.add('hidden');
+    hideLocalPlaceholder();
     localTile.classList.add('screensharing');
     isSharing = true;
     $('screenBtn').classList.add('active');
@@ -4150,6 +4324,9 @@ async function startScreenShare(modeName) {
             for (const peer of peers.values()) applySenderLimits(peer);
         }
     }, 3000);
+    } finally {
+        screenShareBusy = false;
+    }
 }
 
 function screenCaptureSize(track) {
@@ -4158,6 +4335,9 @@ function screenCaptureSize(track) {
 }
 
 async function stopScreenShare() {
+    if ((!isSharing && !screenStream) || screenShareBusy) return;
+    screenShareBusy = true;
+    try {
     // Clear liveness check interval.
     if (screenTrackCheck) { clearInterval(screenTrackCheck); screenTrackCheck = null; }
 
@@ -4191,14 +4371,15 @@ async function stopScreenShare() {
             console.warn('[ScreenShare] camera track ended while sharing, reverting to no-video');
             camEnabled = false;
             cameraStream = null;
+            $('camBtn').classList.add('muted');
+            $('camBtn').textContent = '📵';
         }
         const activeCamTrack = getActiveCameraTrack();
         if (activeCamTrack) {
             localVideo.srcObject = cameraStream;
             localTile.style.display = '';
             updatePreviewDockVisibility();
-            localVideo.style.display = '';
-            localPlaceholder.classList.add('hidden');
+            hideLocalPlaceholder();
         } else {
             hideLocalVideoTile();
         }
@@ -4212,6 +4393,9 @@ async function stopScreenShare() {
     broadcastLocalMediaState();
     logEvent('screen-share-stop');
     for (const peer of peers.values()) applySenderLimits(peer); // audio back to speech bitrate
+    } finally {
+        screenShareBusy = false;
+    }
 }
 
 $('leaveBtn').onclick = leaveCall;
@@ -4227,7 +4411,8 @@ function leaveCall() {
     stopWsHeartbeat();
     stopStallMonitor();
     if (screenTrackCheck) { clearInterval(screenTrackCheck); screenTrackCheck = null; }
-    if (wakeLock) try { wakeLock.release(); } catch {}
+    if (wsPongCheckTimer) { clearTimeout(wsPongCheckTimer); wsPongCheckTimer = null; }
+    if (wakeLock) wakeLock.release().catch(() => {});
     try { sendWs({ type: 'leave' }); } catch {}
     for (const id of Array.from(peers.keys())) removePeer(id);
     if (ws) try { ws.close(); } catch {}
@@ -4259,6 +4444,7 @@ window.addEventListener('pagehide', () => {
 });
 
 // Re-acquire wake lock when page becomes visible (browser may release it)
+let wakeLockPending = false;
 document.addEventListener('visibilitychange', async () => {
     logEvent('visibility', { state: document.visibilityState });
     if (document.visibilityState === 'visible') {
@@ -4267,13 +4453,16 @@ document.addEventListener('visibilitychange', async () => {
         retryRemotePlayback('visible');
         setTimeout(checkMicAfterResume, 1500);
     }
-    if (document.visibilityState === 'visible' && roomId && !wakeLock) {
+    if (document.visibilityState === 'visible' && roomId && !wakeLock && !wakeLockPending) {
+        wakeLockPending = true;
         try {
             if ('wakeLock' in navigator) {
                 wakeLock = await navigator.wakeLock.request('screen');
                 wakeLock.addEventListener('release', () => { wakeLock = null; });
             }
-        } catch {}
+        } catch {} finally {
+            wakeLockPending = false;
+        }
     }
 });
 
@@ -4325,10 +4514,12 @@ $('copyLink').onclick = async () => {
 // ─── Start ────────────────────────────────────────────────
 // Pre-fill username and room from localStorage
 (function() {
-    const saved = localStorage.getItem('vidly-username');
-    const savedRoom = localStorage.getItem('vidly-room');
-    if (saved) $('usernameInput').value = saved;
-    if (savedRoom) $('joinCode').value = savedRoom;
+    try {
+        const saved = localStorage.getItem('vidly-username');
+        const savedRoom = localStorage.getItem('vidly-room');
+        if (saved) $('usernameInput').value = saved;
+        if (savedRoom) $('joinCode').value = savedRoom;
+    } catch {}
 })();
 route();
 </script>
