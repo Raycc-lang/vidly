@@ -261,10 +261,6 @@ class NativeWebRtcClient(
         }
     }
 
-    fun onPeerVideoInactive(peerId: String) {
-        if (remoteVideoPeerId == peerId) clearRemoteVideo()
-    }
-
     fun getRemoteVideoFrameAgeMs(): Long {
         if (renderedRemoteVideoTrack == null && renderedRemoteCameraTrack == null) return Long.MAX_VALUE
         val lastFrameAt = remoteVideoFrameTimestampMs
@@ -336,9 +332,6 @@ class NativeWebRtcClient(
         }
         broadcastMediaState()
     }
-
-    fun isMicLive() = micLive
-    fun isCameraLive() = cameraLive
 
     /** Start camera preview: capture + show in localRenderer; do NOT push to peer senders. */
     fun startCameraPreview() {
@@ -428,12 +421,12 @@ class NativeWebRtcClient(
      * @param resultData the Intent returned by MediaProjectionManager consent
      *                  dialog; required and only read when [enabled] is true.
      */
-    fun setScreenEnabled(enabled: Boolean, resultData: Intent? = null) {
+    fun setScreenEnabled(enabled: Boolean, resultData: Intent? = null): Boolean {
         if (enabled) {
-            ensureScreenTrack(resultData ?: return)
+            ensureScreenTrack(resultData ?: return false)
             val track = localScreenTrack ?: run {
                 Log.e("VidlyScreen", "setScreenEnabled: localScreenTrack is null after ensureScreenTrack")
-                return
+                return false
             }
             Log.i("VidlyScreen", "setScreenEnabled(true): adding screen track to ${peers.size} peers")
             peers.values.forEach { peer ->
@@ -455,9 +448,8 @@ class NativeWebRtcClient(
             status("Screen share off")
         }
         broadcastMediaState()
+        return screenLive
     }
-
-    fun isScreenLive() = screenLive
 
     /**
      * Build the screen capture pipeline: ScreenCapturerAndroid →
@@ -1098,6 +1090,7 @@ class NativeWebRtcClient(
         peer.pc.createOffer(object : SimpleSdpObserver() {
             override fun onCreateSuccess(desc: SessionDescription) {
                 main.post {
+                    if (peers[peer.id] !== peer) return@post
                     if (!peer.makingOffer) return@post
                     if (peer.pc.signalingState() != PeerConnection.SignalingState.STABLE) {
                         peer.makingOffer = false
@@ -1109,6 +1102,7 @@ class NativeWebRtcClient(
 
             override fun onCreateFailure(error: String) {
                 main.post {
+                    if (peers[peer.id] !== peer) return@post
                     peer.makingOffer = false
                     status("Offer failed: $error")
                 }
@@ -1225,11 +1219,17 @@ class NativeWebRtcClient(
     private fun makeAnswer(peer: Peer) {
         peer.pc.createAnswer(object : SimpleSdpObserver() {
             override fun onCreateSuccess(desc: SessionDescription) {
-                main.post { setLocalAndSend(peer, desc) }
+                main.post {
+                    if (peers[peer.id] !== peer) return@post
+                    setLocalAndSend(peer, desc)
+                }
             }
 
             override fun onCreateFailure(error: String) {
-                main.post { status("Answer failed: $error") }
+                main.post {
+                    if (peers[peer.id] !== peer) return@post
+                    status("Answer failed: $error")
+                }
             }
         }, MediaConstraints())
     }
@@ -1238,6 +1238,7 @@ class NativeWebRtcClient(
         peer.pc.setLocalDescription(object : SimpleSdpObserver() {
             override fun onSetSuccess() {
                 main.post {
+                    if (peers[peer.id] !== peer) return@post
                     peer.makingOffer = false
                     signaling.sendSignal(peer.id, JSONObject().put("description", desc.toJson()))
                     if (desc.type == SessionDescription.Type.OFFER) scheduleOfferTimeout(peer)
@@ -1246,6 +1247,7 @@ class NativeWebRtcClient(
 
             override fun onSetFailure(error: String) {
                 main.post {
+                    if (peers[peer.id] !== peer) return@post
                     peer.makingOffer = false
                     status("Local SDP failed: $error")
                 }
@@ -1333,6 +1335,7 @@ class NativeWebRtcClient(
             override fun onSetSuccess() {
                 main.post {
                     if (isAnswer) peer.pendingRemoteAnswers = (peer.pendingRemoteAnswers - 1).coerceAtLeast(0)
+                    if (peers[peer.id] !== peer) return@post
                     // The pending-offer state resolved (their answer applied,
                     // or their offer accepted) — the watchdog can stand down,
                     // and negotiation demonstrably progressed, so the retry
@@ -1346,6 +1349,7 @@ class NativeWebRtcClient(
             override fun onSetFailure(error: String) {
                 main.post {
                     if (isAnswer) peer.pendingRemoteAnswers = (peer.pendingRemoteAnswers - 1).coerceAtLeast(0)
+                    if (peers[peer.id] !== peer) return@post
                     Log.w(
                         NEGO_TAG,
                         "SRD(${type.canonicalForm()}) failed for ${peer.id}: $error " +
@@ -1372,6 +1376,7 @@ class NativeWebRtcClient(
                 // Marshalled to main: the live flags are main-owned state.
                 if (dc.state() != DataChannel.State.OPEN) return
                 main.post {
+                    if (peers[peer.id] !== peer) return@post
                     val payload = JSONObject()
                         .put("type", "media-state")
                         .put("mic", micLive)
@@ -1391,7 +1396,10 @@ class NativeWebRtcClient(
                 // block mutates peer/track-role state that main owns.
                 val bytes = ByteArray(buffer.data.remaining())
                 buffer.data.get(bytes)
-                main.post { handleChatMessage(bytes) }
+                main.post {
+                    if (peers[peer.id] !== peer) return@post
+                    handleChatMessage(bytes)
+                }
             }
 
             private fun handleChatMessage(bytes: ByteArray) {
@@ -1462,6 +1470,7 @@ class NativeWebRtcClient(
     private inner class PeerObserver(private val peer: Peer) : PeerConnection.Observer {
         override fun onIceCandidate(candidate: IceCandidate) {
             main.post {
+                if (peers[peer.id] !== peer) return@post
                 signaling.sendSignal(
                     peer.id,
                     JSONObject().put(
@@ -1546,6 +1555,7 @@ class NativeWebRtcClient(
         override fun onDataChannel(channel: DataChannel?) {
             val dc = channel ?: return
             main.post {
+                if (peers[peer.id] !== peer) return@post
                 when (dc.label()) {
                     "file" -> attachFileChannel(peer, dc)
                     else -> attachChatChannel(peer, dc)
@@ -1605,6 +1615,9 @@ class NativeWebRtcClient(
             offerTimeout = null
             runCatching { chatChannel?.close() }
             runCatching { fileChannel?.close() }
+            synchronized(fileChannelLock) {
+                fileChannelLock.notifyAll()
+            }
             runCatching { pc.close() }
         }
     }

@@ -85,6 +85,7 @@ class BeautyVideoProcessor : VideoProcessor {
         flipMatrixRotated.postTranslate(0f, 1f) // remap back into [0,1]
     }
 
+    @Volatile
     private var sink: VideoSink? = null
 
     private data class PooledTexture(val textureId: Int, val width: Int, val height: Int)
@@ -114,6 +115,9 @@ class BeautyVideoProcessor : VideoProcessor {
         var vertexBuffer: FloatBuffer? = null
         var texCoordBuffer: FloatBuffer? = null
         var yuvConverter: YuvConverter? = null
+        // Per-frame scratch owned strictly by this generation's render thread.
+        val texMatrix4 = FloatArray(16)
+        val androidMatrix3 = FloatArray(9)
         // Set on the render thread once release() ran; late texture-recycle
         // posts check it so they never touch the destroyed context.
         var released = false
@@ -124,10 +128,6 @@ class BeautyVideoProcessor : VideoProcessor {
     // setSink(null); frame code snapshots it into a local before use.
     @Volatile
     private var gl: Gl? = null
-
-    // Per-frame scratch, only touched by the active generation's render thread.
-    private val texMatrix4 = FloatArray(16)
-    private val androidMatrix3 = FloatArray(9)
 
     override fun setSink(sink: VideoSink?) {
         this.sink = sink
@@ -216,9 +216,10 @@ class BeautyVideoProcessor : VideoProcessor {
         try {
             val width = buffer.width
             val height = buffer.height
-            outputTexture = getOrCreateTexture(g, width, height)
+            val (texId, isFresh) = getOrCreateTexture(g, width, height)
+            outputTexture = texId
 
-            renderBeautyPass(g, buffer, outputTexture, width, height)
+            renderBeautyPass(g, buffer, outputTexture, width, height, checkFbo = isFresh)
 
             // Force the GPU to finish writing before the encoder/renderer can sample it.
             GLES20.glFinish()
@@ -234,12 +235,16 @@ class BeautyVideoProcessor : VideoProcessor {
                 g.yuvConverter!!,
                 Runnable { recycleTexture(g, capturedTexture, width, height) }
             )
+            // Ownership transferred to outBuffer's release callback.
+            outputTexture = 0
 
             val processed = VideoFrame(outBuffer, workingFrame.rotation, workingFrame.timestampNs)
-            out.onFrame(processed)
-            processed.release()
-            delivered = true
-            outputTexture = 0
+            try {
+                out.onFrame(processed)
+                delivered = true
+            } finally {
+                processed.release()
+            }
         } catch (t: Throwable) {
             // Don't drop the frame on a transient GL error.
             if (!delivered) out.onFrame(workingFrame)
@@ -289,7 +294,7 @@ class BeautyVideoProcessor : VideoProcessor {
     // ---- Initialization & teardown -----------------------------------------
 
     private fun initGl(): Gl {
-        val looper = Looper.myLooper() ?: Looper.getMainLooper()
+        val looper = Looper.myLooper() ?: error("No Looper on capture thread")
         val g = Gl(Handler(looper))
 
         // Save the camera thread's current EGL binding up front. The old code
@@ -305,91 +310,121 @@ class BeautyVideoProcessor : VideoProcessor {
         // Use the camera thread's currently-bound context as the share group
         // so we can sample the OES texture it produced.
         val sharedContext = priorContext
-        val eglDisplay = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
-        if (eglDisplay == EGL14.EGL_NO_DISPLAY) error("eglGetDisplay failed")
-        g.eglDisplay = eglDisplay
-        val versions = IntArray(2)
-        if (!EGL14.eglInitialize(eglDisplay, versions, 0, versions, 1)) {
-            error("eglInitialize failed")
-        }
-
-        val configAttribs = intArrayOf(
-            EGL14.EGL_RED_SIZE, 8,
-            EGL14.EGL_GREEN_SIZE, 8,
-            EGL14.EGL_BLUE_SIZE, 8,
-            EGL14.EGL_ALPHA_SIZE, 8,
-            EGL14.EGL_RENDERABLE_TYPE, EGL14.EGL_OPENGL_ES2_BIT,
-            EGL14.EGL_SURFACE_TYPE, EGL14.EGL_PBUFFER_BIT,
-            EGL14.EGL_NONE
-        )
-        val configs = arrayOfNulls<EGLConfig>(1)
-        val numConfigs = IntArray(1)
-        if (!EGL14.eglChooseConfig(eglDisplay, configAttribs, 0, configs, 0, 1, numConfigs, 0) ||
-            numConfigs[0] == 0
-        ) {
-            error("eglChooseConfig failed")
-        }
-        val config = configs[0] ?: error("No EGL config")
-
-        val ctxAttribs = intArrayOf(EGL14.EGL_CONTEXT_CLIENT_VERSION, 2, EGL14.EGL_NONE)
-        g.eglContext = EGL14.eglCreateContext(eglDisplay, config, sharedContext, ctxAttribs, 0)
-        if (g.eglContext == EGL14.EGL_NO_CONTEXT) error("eglCreateContext failed")
-
-        val surfaceAttribs = intArrayOf(
-            EGL14.EGL_WIDTH, 1280,
-            EGL14.EGL_HEIGHT, 720,
-            EGL14.EGL_NONE
-        )
-        g.eglSurface = EGL14.eglCreatePbufferSurface(eglDisplay, config, surfaceAttribs, 0)
-        if (g.eglSurface == EGL14.EGL_NO_SURFACE) error("eglCreatePbufferSurface failed")
-
-        if (!EGL14.eglMakeCurrent(eglDisplay, g.eglSurface, g.eglSurface, g.eglContext)) {
-            error("eglMakeCurrent failed during init")
-        }
-
+        var displayInitialized = false
         try {
-            g.program = buildProgram()
-            g.aPositionLoc = GLES20.glGetAttribLocation(g.program, "aPosition")
-            g.aTexCoordLoc = GLES20.glGetAttribLocation(g.program, "aTexCoord")
-            g.uTexMatrixLoc = GLES20.glGetUniformLocation(g.program, "uTexMatrix")
-            g.uTextureLoc = GLES20.glGetUniformLocation(g.program, "uTexture")
-            g.uTexelSizeLoc = GLES20.glGetUniformLocation(g.program, "uTexelSize")
-            g.uIntensityLoc = GLES20.glGetUniformLocation(g.program, "uIntensity")
-            g.uBrightnessLoc = GLES20.glGetUniformLocation(g.program, "uBrightness")
-            g.uContrastLoc = GLES20.glGetUniformLocation(g.program, "uContrast")
-            g.uSaturationLoc = GLES20.glGetUniformLocation(g.program, "uSaturation")
-
-            g.vertexBuffer = floatBufferOf(
-                -1f, -1f,
-                1f, -1f,
-                -1f, 1f,
-                1f, 1f
-            )
-            g.texCoordBuffer = floatBufferOf(
-                0f, 0f,
-                1f, 0f,
-                0f, 1f,
-                1f, 1f
-            )
-
-            val fbos = IntArray(1)
-            GLES20.glGenFramebuffers(1, fbos, 0)
-            g.fbo = fbos[0]
-
-            g.yuvConverter = YuvConverter()
-        } finally {
-            // Restore the camera thread's prior binding; per-frame code
-            // re-binds our context around each pass.
-            if (priorDisplay != EGL14.EGL_NO_DISPLAY && priorContext != EGL14.EGL_NO_CONTEXT) {
-                EGL14.eglMakeCurrent(priorDisplay, priorDraw, priorRead, priorContext)
-            } else {
-                EGL14.eglMakeCurrent(
-                    eglDisplay,
-                    EGL14.EGL_NO_SURFACE,
-                    EGL14.EGL_NO_SURFACE,
-                    EGL14.EGL_NO_CONTEXT
-                )
+            val eglDisplay = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
+            if (eglDisplay == EGL14.EGL_NO_DISPLAY) error("eglGetDisplay failed")
+            g.eglDisplay = eglDisplay
+            val versions = IntArray(2)
+            if (!EGL14.eglInitialize(eglDisplay, versions, 0, versions, 1)) {
+                error("eglInitialize failed")
             }
+            displayInitialized = true
+
+            val configAttribs = intArrayOf(
+                EGL14.EGL_RED_SIZE, 8,
+                EGL14.EGL_GREEN_SIZE, 8,
+                EGL14.EGL_BLUE_SIZE, 8,
+                EGL14.EGL_ALPHA_SIZE, 8,
+                EGL14.EGL_RENDERABLE_TYPE, EGL14.EGL_OPENGL_ES2_BIT,
+                EGL14.EGL_SURFACE_TYPE, EGL14.EGL_PBUFFER_BIT,
+                EGL14.EGL_NONE
+            )
+            val configs = arrayOfNulls<EGLConfig>(1)
+            val numConfigs = IntArray(1)
+            if (!EGL14.eglChooseConfig(eglDisplay, configAttribs, 0, configs, 0, 1, numConfigs, 0) ||
+                numConfigs[0] == 0
+            ) {
+                error("eglChooseConfig failed")
+            }
+            val config = configs[0] ?: error("No EGL config")
+
+            val ctxAttribs = intArrayOf(EGL14.EGL_CONTEXT_CLIENT_VERSION, 2, EGL14.EGL_NONE)
+            g.eglContext = EGL14.eglCreateContext(eglDisplay, config, sharedContext, ctxAttribs, 0)
+            if (g.eglContext == EGL14.EGL_NO_CONTEXT) error("eglCreateContext failed")
+
+            // All rendering targets g.fbo, so a 1x1 dummy pbuffer suffices (~3.7 MB saved).
+            val surfaceAttribs = intArrayOf(
+                EGL14.EGL_WIDTH, 1,
+                EGL14.EGL_HEIGHT, 1,
+                EGL14.EGL_NONE
+            )
+            g.eglSurface = EGL14.eglCreatePbufferSurface(eglDisplay, config, surfaceAttribs, 0)
+            if (g.eglSurface == EGL14.EGL_NO_SURFACE) error("eglCreatePbufferSurface failed")
+
+            if (!EGL14.eglMakeCurrent(eglDisplay, g.eglSurface, g.eglSurface, g.eglContext)) {
+                error("eglMakeCurrent failed during init")
+            }
+
+            try {
+                g.program = buildProgram()
+                g.aPositionLoc = GLES20.glGetAttribLocation(g.program, "aPosition")
+                g.aTexCoordLoc = GLES20.glGetAttribLocation(g.program, "aTexCoord")
+                g.uTexMatrixLoc = GLES20.glGetUniformLocation(g.program, "uTexMatrix")
+                g.uTextureLoc = GLES20.glGetUniformLocation(g.program, "uTexture")
+                g.uTexelSizeLoc = GLES20.glGetUniformLocation(g.program, "uTexelSize")
+                g.uIntensityLoc = GLES20.glGetUniformLocation(g.program, "uIntensity")
+                g.uBrightnessLoc = GLES20.glGetUniformLocation(g.program, "uBrightness")
+                g.uContrastLoc = GLES20.glGetUniformLocation(g.program, "uContrast")
+                g.uSaturationLoc = GLES20.glGetUniformLocation(g.program, "uSaturation")
+
+                g.vertexBuffer = floatBufferOf(
+                    -1f, -1f,
+                    1f, -1f,
+                    -1f, 1f,
+                    1f, 1f
+                )
+                g.texCoordBuffer = floatBufferOf(
+                    0f, 0f,
+                    1f, 0f,
+                    0f, 1f,
+                    1f, 1f
+                )
+
+                val fbos = IntArray(1)
+                GLES20.glGenFramebuffers(1, fbos, 0)
+                g.fbo = fbos[0]
+
+                g.yuvConverter = YuvConverter()
+            } finally {
+                // Restore the camera thread's prior binding; per-frame code
+                // re-binds our context around each pass.
+                if (priorDisplay != EGL14.EGL_NO_DISPLAY && priorContext != EGL14.EGL_NO_CONTEXT) {
+                    EGL14.eglMakeCurrent(priorDisplay, priorDraw, priorRead, priorContext)
+                } else {
+                    EGL14.eglMakeCurrent(
+                        eglDisplay,
+                        EGL14.EGL_NO_SURFACE,
+                        EGL14.EGL_NO_SURFACE,
+                        EGL14.EGL_NO_CONTEXT
+                    )
+                }
+            }
+        } catch (t: Throwable) {
+            if (g.eglContext != EGL14.EGL_NO_CONTEXT && g.eglSurface != EGL14.EGL_NO_SURFACE) {
+                if (EGL14.eglMakeCurrent(g.eglDisplay, g.eglSurface, g.eglSurface, g.eglContext)) {
+                    if (g.program != 0) { GLES20.glDeleteProgram(g.program); g.program = 0 }
+                    if (g.fbo != 0) { GLES20.glDeleteFramebuffers(1, intArrayOf(g.fbo), 0); g.fbo = 0 }
+                    if (priorDisplay != EGL14.EGL_NO_DISPLAY && priorContext != EGL14.EGL_NO_CONTEXT) {
+                        EGL14.eglMakeCurrent(priorDisplay, priorDraw, priorRead, priorContext)
+                    } else {
+                        EGL14.eglMakeCurrent(g.eglDisplay, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT)
+                    }
+                }
+            }
+            if (g.eglSurface != EGL14.EGL_NO_SURFACE) {
+                EGL14.eglDestroySurface(g.eglDisplay, g.eglSurface)
+                g.eglSurface = EGL14.EGL_NO_SURFACE
+            }
+            if (g.eglContext != EGL14.EGL_NO_CONTEXT) {
+                EGL14.eglDestroyContext(g.eglDisplay, g.eglContext)
+                g.eglContext = EGL14.EGL_NO_CONTEXT
+            }
+            if (displayInitialized && g.eglDisplay != EGL14.EGL_NO_DISPLAY) {
+                EGL14.eglTerminate(g.eglDisplay)
+                g.eglDisplay = EGL14.EGL_NO_DISPLAY
+            }
+            throw t
         }
 
         return g
@@ -427,8 +462,6 @@ class BeautyVideoProcessor : VideoProcessor {
                 GLES20.glDeleteFramebuffers(1, intArrayOf(g.fbo), 0)
                 g.fbo = 0
             }
-            g.yuvConverter?.release()
-            g.yuvConverter = null
             synchronized(g.texturePool) {
                 for (pt in g.texturePool) {
                     GLES20.glDeleteTextures(1, intArrayOf(pt.textureId), 0)
@@ -447,6 +480,10 @@ class BeautyVideoProcessor : VideoProcessor {
                 )
             }
         }
+        // YuvConverter allocates its FBO/shader in SurfaceTextureHelper's context
+        // (priorContext), so release it after restoring priorContext.
+        g.yuvConverter?.release()
+        g.yuvConverter = null
         if (g.eglSurface != EGL14.EGL_NO_SURFACE) {
             EGL14.eglDestroySurface(g.eglDisplay, g.eglSurface)
             g.eglSurface = EGL14.EGL_NO_SURFACE
@@ -457,18 +494,25 @@ class BeautyVideoProcessor : VideoProcessor {
         g.eglDisplay = EGL14.EGL_NO_DISPLAY
     }
 
-    private fun getOrCreateTexture(g: Gl, width: Int, height: Int): Int {
+    private fun getOrCreateTexture(g: Gl, width: Int, height: Int): Pair<Int, Boolean> {
         synchronized(g.texturePool) {
             val iterator = g.texturePool.iterator()
             while (iterator.hasNext()) {
                 val pt = iterator.next()
                 if (pt.width == width && pt.height == height) {
                     iterator.remove()
-                    return pt.textureId
+                    return pt.textureId to false
                 }
             }
+            // Resolution changed: evict stale-dimension textures so the pool can refill.
+            if (g.texturePool.isNotEmpty()) {
+                for (pt in g.texturePool) {
+                    GLES20.glDeleteTextures(1, intArrayOf(pt.textureId), 0)
+                }
+                g.texturePool.clear()
+            }
         }
-        return createRgbaTexture(width, height)
+        return createRgbaTexture(width, height) to true
     }
 
     private fun recycleTexture(g: Gl, textureId: Int, width: Int, height: Int) {
@@ -520,7 +564,8 @@ class BeautyVideoProcessor : VideoProcessor {
         buffer: VideoFrame.TextureBuffer,
         outputTextureId: Int,
         width: Int,
-        height: Int
+        height: Int,
+        checkFbo: Boolean
     ) {
         // Bind the FBO with the output texture as color attachment.
         GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, g.fbo)
@@ -531,9 +576,11 @@ class BeautyVideoProcessor : VideoProcessor {
             outputTextureId,
             0
         )
-        val status = GLES20.glCheckFramebufferStatus(GLES20.GL_FRAMEBUFFER)
-        if (status != GLES20.GL_FRAMEBUFFER_COMPLETE) {
-            error("FBO incomplete: 0x${Integer.toHexString(status)}")
+        if (checkFbo) {
+            val status = GLES20.glCheckFramebufferStatus(GLES20.GL_FRAMEBUFFER)
+            if (status != GLES20.GL_FRAMEBUFFER_COMPLETE) {
+                error("FBO incomplete: 0x${Integer.toHexString(status)}")
+            }
         }
         GLES20.glViewport(0, 0, width, height)
         GLES20.glClearColor(0f, 0f, 0f, 1f)
@@ -567,8 +614,8 @@ class BeautyVideoProcessor : VideoProcessor {
         GLES20.glUniform1i(g.uTextureLoc, 0)
 
         // Convert the buffer's 3x3 transform matrix into a 4x4 used by GLSL.
-        toGl4x4(buffer.transformMatrix, texMatrix4)
-        GLES20.glUniformMatrix4fv(g.uTexMatrixLoc, 1, false, texMatrix4, 0)
+        toGl4x4(g, buffer.transformMatrix, g.texMatrix4)
+        GLES20.glUniformMatrix4fv(g.uTexMatrixLoc, 1, false, g.texMatrix4, 0)
 
         // Beauty parameters. The shader reads luma from the OES sample directly,
         // so coefficients are in [0,1] color space.
@@ -622,12 +669,23 @@ class BeautyVideoProcessor : VideoProcessor {
 
     private fun buildProgram(): Int {
         val vs = compile(GLES20.GL_VERTEX_SHADER, VERTEX_SHADER)
-        val fs = compile(GLES20.GL_FRAGMENT_SHADER, FRAGMENT_SHADER)
+        val fs = try {
+            compile(GLES20.GL_FRAGMENT_SHADER, FRAGMENT_SHADER)
+        } catch (t: Throwable) {
+            GLES20.glDeleteShader(vs)
+            throw t
+        }
         val prog = GLES20.glCreateProgram()
-        if (prog == 0) error("glCreateProgram failed")
+        if (prog == 0) {
+            GLES20.glDeleteShader(vs)
+            GLES20.glDeleteShader(fs)
+            error("glCreateProgram failed")
+        }
         GLES20.glAttachShader(prog, vs)
         GLES20.glAttachShader(prog, fs)
         GLES20.glLinkProgram(prog)
+        GLES20.glDeleteShader(vs)
+        GLES20.glDeleteShader(fs)
         val linked = IntArray(1)
         GLES20.glGetProgramiv(prog, GLES20.GL_LINK_STATUS, linked, 0)
         if (linked[0] == 0) {
@@ -635,8 +693,6 @@ class BeautyVideoProcessor : VideoProcessor {
             GLES20.glDeleteProgram(prog)
             error("Program link failed: $log")
         }
-        GLES20.glDeleteShader(vs)
-        GLES20.glDeleteShader(fs)
         return prog
     }
 
@@ -659,18 +715,19 @@ class BeautyVideoProcessor : VideoProcessor {
      * Convert the [android.graphics.Matrix] used by [VideoFrame.TextureBuffer]
      * (a 3x3 affine matrix on (s,t) coords) to the column-major 4x4 used by GLSL.
      */
-    private fun toGl4x4(src: Matrix, dst: FloatArray) {
-        src.getValues(androidMatrix3)
-        // androidMatrix3 layout: [scaleX, skewX, transX, skewY, scaleY, transY, persp0, persp1, persp2]
+    private fun toGl4x4(g: Gl, src: Matrix, dst: FloatArray) {
+        val m3 = g.androidMatrix3
+        src.getValues(m3)
+        // m3 layout: [scaleX, skewX, transX, skewY, scaleY, transY, persp0, persp1, persp2]
         // GL column-major 4x4 acting on vec4(s, t, 0, 1):
         for (i in 0 until 16) dst[i] = 0f
-        dst[0] = androidMatrix3[0]   // m00
-        dst[1] = androidMatrix3[3]   // m10
-        dst[4] = androidMatrix3[1]   // m01
-        dst[5] = androidMatrix3[4]   // m11
+        dst[0] = m3[0]   // m00
+        dst[1] = m3[3]   // m10
+        dst[4] = m3[1]   // m01
+        dst[5] = m3[4]   // m11
         dst[10] = 1f
-        dst[12] = androidMatrix3[2]  // m02 (translate s)
-        dst[13] = androidMatrix3[5]  // m12 (translate t)
+        dst[12] = m3[2]  // m02 (translate s)
+        dst[13] = m3[5]  // m12 (translate t)
         dst[15] = 1f
     }
 

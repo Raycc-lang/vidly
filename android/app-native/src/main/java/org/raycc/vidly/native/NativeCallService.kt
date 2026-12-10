@@ -12,14 +12,15 @@ import android.os.Binder
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
-import android.os.SystemClock
 
 class NativeCallService : Service() {
     private val binder = LocalBinder()
     private var wakeLock: PowerManager.WakeLock? = null
+    private var callStartedAtMs: Long = 0L
 
     override fun onCreate() {
         super.onCreate()
+        callStartedAtMs = System.currentTimeMillis()
         ensureChannel(this)
     }
 
@@ -93,7 +94,7 @@ class NativeCallService : Service() {
             .setContentIntent(pendingIntent)
             .setOngoing(true)
             .setUsesChronometer(true)
-            .setWhen(SystemClock.elapsedRealtime())
+            .setWhen(if (callStartedAtMs > 0L) callStartedAtMs else System.currentTimeMillis())
             .setCategory(Notification.CATEGORY_CALL)
             .build()
     }
@@ -119,7 +120,7 @@ class NativeCallService : Service() {
         }
 
         fun stop(context: Context) {
-            context.startService(Intent(context, NativeCallService::class.java).setAction(ACTION_STOP))
+            context.stopService(Intent(context, NativeCallService::class.java))
         }
 
         fun ensureChannel(context: Context) {

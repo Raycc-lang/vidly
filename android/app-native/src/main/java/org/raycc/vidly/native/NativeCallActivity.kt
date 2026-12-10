@@ -12,7 +12,6 @@ import android.content.ComponentName
 import android.content.ContentValues
 import android.content.Context
 import android.content.ServiceConnection
-import android.content.SharedPreferences
 import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
@@ -67,7 +66,6 @@ import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
 import android.text.style.URLSpan
-import android.util.Log
 import okhttp3.Call
 import okhttp3.Callback
 import okhttp3.OkHttpClient
@@ -111,12 +109,10 @@ class NativeCallActivity : Activity(),
     private lateinit var headerBar: LinearLayout
     private lateinit var roomLabel: TextView
     private lateinit var headerStatusLabel: TextView
-    private lateinit var participantsScroll: HorizontalScrollView
     private lateinit var participantsRow: LinearLayout
     // Bottom container (controls + chat)
     private lateinit var bottomContainer: LinearLayout
     private lateinit var controlsRow: LinearLayout
-    private lateinit var chatBox: LinearLayout
     private lateinit var chatMessagesContainer: LinearLayout
     private lateinit var chatScroll: ScrollView
     private lateinit var chatList: LinearLayout
@@ -137,7 +133,6 @@ class NativeCallActivity : Activity(),
     private var cameraButton: Button? = null
     private var speakerButton: Button? = null
     private var screenButton: Button? = null
-    private var hangupButton: Button? = null
 
     // Screen share
     private var screenSharing = false
@@ -166,7 +161,9 @@ class NativeCallActivity : Activity(),
     // State
     private val signaling = NativeSignalingClient(this, this)
     private val http = OkHttpClient()
+    @Volatile
     private var rtc: NativeWebRtcClient? = null
+    private var joinGeneration = 0
     private var micEnabled = false
     private var cameraEnabled = false
     private var inPreview = false
@@ -259,7 +256,6 @@ class NativeCallActivity : Activity(),
         super.onCreate(savedInstanceState)
         requestWindowFeature(Window.FEATURE_NO_TITLE)
         window.clearFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN)
-        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         // Allow content to extend into display cutout, then apply insets manually
         // so the header bar (and status text) clear notches/punch-holes.
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
@@ -302,11 +298,15 @@ class NativeCallActivity : Activity(),
     }
 
     override fun onStop() {
-        NativeIncomingCallListener.setAppForeground(this, false)
+        if (!callActive) {
+            NativeIncomingCallListener.setAppForeground(this, false)
+        }
         super.onStop()
     }
 
     override fun onDestroy() {
+        joinGeneration++
+        stopFrameHealthMonitor()
         if (userRequestedLeave || !callActive) {
             signaling.leave()
         }
@@ -314,9 +314,7 @@ class NativeCallActivity : Activity(),
         rtc?.dispose()
         rtc = null
         resetCallAudioRouting()
-        if (screenSharing) {
-            screenSharing = false
-        }
+        screenSharing = false
         if (serviceBound) {
             unbindService(serviceConnection)
             serviceBound = false
@@ -327,6 +325,8 @@ class NativeCallActivity : Activity(),
             callActive = false
         }
         updateProximitySensorState()
+        http.dispatcher.cancelAll()
+        http.connectionPool.evictAll()
         http.dispatcher.executorService.shutdown()
         super.onDestroy()
     }
@@ -334,7 +334,7 @@ class NativeCallActivity : Activity(),
     override fun onUserLeaveHint() {
         super.onUserLeaveHint()
         val hasVideo = cameraEnabled || hasRemoteVideo
-        if (callActive && hasVideo && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        if (callActive && hasVideo) {
             try {
                 val params = PictureInPictureParams.Builder()
                     .setAspectRatio(Rational(16, 9))
@@ -354,10 +354,13 @@ class NativeCallActivity : Activity(),
         headerBar.visibility = visibility
         bottomContainer.visibility = visibility
         chatMessagesContainer.visibility = visibility
+        updateVideoContainerLayout()
         updatePreviewDockVisibility()
         if (isInPictureInPictureMode) {
             previewControls.visibility = View.GONE
             reactionPicker.visibility = View.GONE
+        } else if (inPreview) {
+            previewControls.visibility = View.VISIBLE
         }
     }
 
@@ -374,17 +377,35 @@ class NativeCallActivity : Activity(),
     // ─── Signaling listener callbacks ─────────────────────────
 
     override fun onJoined(roomId: String, peers: List<NativeSignalingClient.PeerInfo>) {
+        // decisions/001: rejoin tears down all PCs and DataChannels; reset
+        // per-peer UI and transfer state to stay in sync.
+        connectedPeerIds.clear()
+        peerMediaStates.clear()
+        hasRemoteVideo = false
+        hasRemoteCamera = false
+        activeIncomingByPeer.clear()
+        incomingFiles.clear()
+        outgoingFiles.clear()
         rtc?.onJoined(peers)
         participants.clear()
         peers.forEach { participants[it.peerId] = it.username ?: "Peer" }
+        updatePreviewDockVisibility()
         refreshParticipants()
+        updateProximitySensorState()
         setCallActive(true)
     }
 
     override fun onPeerJoined(peer: NativeSignalingClient.PeerInfo) {
+        // peer-resumed also maps here: clear any stale state for this peerId
+        // before the rebuilt PC/DataChannel comes up (decisions/001).
+        peerMediaStates.remove(peer.peerId)
+        connectedPeerIds.remove(peer.peerId)
+        activeIncomingByPeer.remove(peer.peerId)
+        incomingFiles.entries.removeAll { it.value.fromPeerId == peer.peerId }
         rtc?.onPeerJoined(peer)
         participants[peer.peerId] = peer.username ?: "Peer"
         refreshParticipants()
+        updateProximitySensorState()
     }
 
     override fun onPeerLeft(peerId: String, username: String?) {
@@ -436,13 +457,26 @@ class NativeCallActivity : Activity(),
     }
 
     override fun onRoomFull() {
-        updateHeaderStatus("Room is full.")
-        showJoinPanel()
+        abortJoinAttempt("Room is full.")
     }
 
     override fun onUsernameTaken(username: String) {
-        updateHeaderStatus("Name \"$username\" is already taken.")
+        abortJoinAttempt("Name \"$username\" is already taken.")
+    }
+
+    private fun abortJoinAttempt(message: String) {
+        joinGeneration++
+        signaling.leave()
+        rtc?.dispose()
+        rtc = null
+        resetCallAudioRouting()
+        micEnabled = false
+        cameraEnabled = false
+        inPreview = false
+        screenSharing = false
+        setCallActive(false)
         showJoinPanel()
+        Toast.makeText(this, message, Toast.LENGTH_LONG).show()
     }
 
     override fun onStatus(message: String) {
@@ -718,7 +752,7 @@ class NativeCallActivity : Activity(),
         }
         row.addView(headerStatusLabel, LinearLayout.LayoutParams(0, -2, 1f))
 
-        participantsScroll = HorizontalScrollView(this).apply {
+        val participantsScroll = HorizontalScrollView(this).apply {
             isHorizontalScrollBarEnabled = false
             overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
         }
@@ -907,7 +941,6 @@ class NativeCallActivity : Activity(),
         val hangup = compactIconButton("📞", Color.WHITE, Color.rgb(177, 60, 60)).apply {
             setOnClickListener { leaveCall() }
         }
-        hangupButton = hangup
         controlsRow.addView(hangup, LinearLayout.LayoutParams(ctrlW, ctrlH).apply { marginStart = ctrlGap })
 
         // 4) Chat input row (inside chatMessagesContainer, hidden when collapsed)
@@ -1061,10 +1094,11 @@ class NativeCallActivity : Activity(),
         val username = usernameInput.text.toString().trim().take(32)
         val room = roomInput.text.toString().trim().lowercase().replace(Regex("[^a-z0-9_-]"), "")
         if (username.isBlank() || room.isBlank()) {
-            updateHeaderStatus("Enter a name and room code.")
+            Toast.makeText(this, "Enter a name and room code.", Toast.LENGTH_SHORT).show()
             return
         }
 
+        val gen = ++joinGeneration
         currentRoom = room
         currentUsername = username
         userRequestedLeave = false
@@ -1094,6 +1128,7 @@ class NativeCallActivity : Activity(),
         inPreview = false
         fullscreen = false
         screenSharing = false
+        beautySwitch?.isChecked = false
         requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
         updateVideoContainerLayout()
         remoteRenderer.setScalingType(RendererCommon.ScalingType.SCALE_ASPECT_FIT)
@@ -1117,6 +1152,7 @@ class NativeCallActivity : Activity(),
         updateMediaButtons()
 
         rtc?.dispose()
+        rtc = null
 
         // Fetch TURN credentials synchronously BEFORE creating PeerConnections.
         // The old async loadTurnConfig raced with signaling.connect() — peers
@@ -1124,6 +1160,8 @@ class NativeCallActivity : Activity(),
         Thread {
             val turnServers = fetchTurnServersSync()
             runOnUiThread {
+                if (isFinishing || isDestroyed || userRequestedLeave || gen != joinGeneration) return@runOnUiThread
+                rtc?.dispose()
                 rtc = NativeWebRtcClient(
                     this,
                     localRenderer,
@@ -1157,15 +1195,25 @@ class NativeCallActivity : Activity(),
     }
 
     private fun leaveCall() {
+        joinGeneration++
         stopFrameHealthMonitor()
         userRequestedLeave = true
         signaling.leave()
-        rtc?.close()
+        rtc?.dispose()
+        rtc = null
+        micEnabled = false
+        cameraEnabled = false
+        inPreview = false
         screenSharing = false
         resetCallAudioRouting()
         hasRemoteVideo = false
         hasRemoteCamera = false
+        participants.clear()
+        peerMediaStates.clear()
         connectedPeerIds.clear()
+        outgoingFiles.clear()
+        incomingFiles.clear()
+        activeIncomingByPeer.clear()
         showJoinPanel()
         setCallActive(false)
     }
@@ -1178,7 +1226,6 @@ class NativeCallActivity : Activity(),
         rtc?.startCameraPreview()
         showLocalPreview()
         previewControls.visibility = View.VISIBLE
-        cameraButton?.text = "Preview..."
         updateMediaButtons()
     }
 
@@ -1573,7 +1620,7 @@ class NativeCallActivity : Activity(),
     private fun updateVideoContainerLayout() {
         if (!::videoContainer.isInitialized) return
         val params = videoContainer.layoutParams as LinearLayout.LayoutParams
-        if (fullscreen) {
+        if (fullscreen || inPip) {
             params.height = 0
             params.weight = 1f
         } else {
@@ -2126,7 +2173,12 @@ class NativeCallActivity : Activity(),
                 }
                 val uri = contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: return false
                 try {
-                    contentResolver.openOutputStream(uri)?.use { it.write(bytes) } ?: return false
+                    val os = contentResolver.openOutputStream(uri)
+                    if (os == null) {
+                        contentResolver.delete(uri, null, null)
+                        return false
+                    }
+                    os.use { it.write(bytes) }
                     values.clear()
                     values.put(MediaStore.Images.Media.IS_PENDING, 0)
                     contentResolver.update(uri, values, null, null)
@@ -2242,6 +2294,7 @@ class NativeCallActivity : Activity(),
                 Toast.makeText(this, "Screen share permission denied", Toast.LENGTH_SHORT).show()
                 return
             }
+            if (!callActive || rtc == null) return
             // Android 14 ordering: the FGS must already be in the foreground with
             // the mediaProjection type BEFORE the projection token is obtained.
             // The bound service lets us do this synchronously.
@@ -2251,7 +2304,12 @@ class NativeCallActivity : Activity(),
                 return
             }
             service.promoteToMediaProjection()
-            rtc?.setScreenEnabled(true, data)
+            val started = rtc?.setScreenEnabled(true, data) == true
+            if (!started) {
+                service.demoteToDataSync()
+                Toast.makeText(this, "Could not start screen share", Toast.LENGTH_SHORT).show()
+                return
+            }
             screenSharing = true
             updateMediaButtons()
             updateProximitySensorState()
@@ -2281,9 +2339,9 @@ class NativeCallActivity : Activity(),
         for (peerId in targets) {
             sendChatJsonTo(peerId, JSONObject().put("type", "file-offer").put("file", meta))
         }
-        // Show in chat — if image, render the bitmap
+        // Show in chat — if image, render a downsampled bitmap
         if (type.startsWith("image/")) {
-            val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+            val bmp = decodeSampledBitmap(bytes, 1024, 1024)
             if (bmp != null) {
                 appendChatFileImage(currentUsername.ifBlank { "You" }, name, bmp, incoming = false, bytes = bytes, mimeType = type)
             } else {
@@ -2342,13 +2400,15 @@ class NativeCallActivity : Activity(),
 
     private fun handleFileAccept(fromPeerId: String, id: String) {
         val outgoing = outgoingFiles[id] ?: return
-        outgoing.acceptedBy.add(fromPeerId)
+        if (!outgoing.acceptedBy.add(fromPeerId)) return
         Thread { sendFileChunksTo(fromPeerId, outgoing) }.start()
     }
 
     private fun sendFileChunksTo(peerId: String, file: OutgoingFile) {
         if (file.size == 0L) {
-            sendChatJsonTo(peerId, JSONObject().put("type", "file-empty").put("id", file.id))
+            runOnUiThread {
+                sendChatJsonTo(peerId, JSONObject().put("type", "file-empty").put("id", file.id))
+            }
             return
         }
         var offset = 0
@@ -2374,7 +2434,10 @@ class NativeCallActivity : Activity(),
             val chunk = file.bytes.copyOfRange(offset, end)
             val sentOk = rtcRef.sendFileChunk(peerId, chunk)
             if (!sentOk) {
-                runOnUiThread { appendChatText("System", "File send failed: ${file.name}", incoming = true) }
+                runOnUiThread {
+                    cleanupOutgoingTarget(file.id, peerId)
+                    appendChatText("System", "File send failed: ${file.name}", incoming = true)
+                }
                 return
             }
             offset = end
@@ -2387,9 +2450,19 @@ class NativeCallActivity : Activity(),
         )
     }
 
+    private fun cleanupOutgoingTarget(id: String, peerId: String) {
+        val outgoing = outgoingFiles[id] ?: return
+        outgoing.targetPeerIds.remove(peerId)
+        outgoing.acceptedBy.remove(peerId)
+        if (outgoing.targetPeerIds.isEmpty() || outgoing.completedBy.size >= outgoing.targetPeerIds.size) {
+            outgoingFiles.remove(id)
+        }
+    }
+
     private fun handleFileReject(fromPeerId: String, id: String) {
         val outgoing = outgoingFiles[id] ?: return
         runOnUiThread {
+            cleanupOutgoingTarget(id, fromPeerId)
             appendChatText("System", "${rtc?.usernameFor(fromPeerId) ?: "Peer"} rejected ${outgoing.name}", incoming = true)
         }
     }
@@ -2410,6 +2483,42 @@ class NativeCallActivity : Activity(),
         completeIncomingFile(transfer)
     }
 
+    private fun saveBytesToDownloads(bytes: ByteArray, outName: String, mimeType: String): String? {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            try {
+                val values = ContentValues().apply {
+                    put(MediaStore.Downloads.DISPLAY_NAME, outName)
+                    put(MediaStore.Downloads.MIME_TYPE, mimeType.ifBlank { "application/octet-stream" })
+                    put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+                    put(MediaStore.Downloads.IS_PENDING, 1)
+                }
+                val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                if (uri != null) {
+                    try {
+                        val os = contentResolver.openOutputStream(uri)
+                        if (os != null) {
+                            os.use { it.write(bytes) }
+                            values.clear()
+                            values.put(MediaStore.Downloads.IS_PENDING, 0)
+                            contentResolver.update(uri, values, null, null)
+                            return "Downloads/$outName"
+                        }
+                        contentResolver.delete(uri, null, null)
+                    } catch (_: Throwable) {
+                        contentResolver.delete(uri, null, null)
+                    }
+                }
+            } catch (_: Throwable) {}
+        }
+        return try {
+            val outFile = File(filesDir, outName)
+            FileOutputStream(outFile).use { it.write(bytes) }
+            outFile.absolutePath
+        } catch (_: IOException) {
+            null
+        }
+    }
+
     private fun completeIncomingFile(transfer: IncomingFile) {
         val totalMs = SystemClock.elapsedRealtime() - transfer.startedAt
         val mbps = if (totalMs > 0) (transfer.received * 8L) / totalMs / 1000.0 else 0.0
@@ -2417,47 +2526,60 @@ class NativeCallActivity : Activity(),
             "VidlyFile",
             "recv ${transfer.name} ${transfer.received}B in ${totalMs}ms → %.1f Mb/s (chunks=${transfer.chunks.size})".format(mbps)
         )
-        val all = ByteArray(transfer.received.toInt())
-        var offset = 0
-        for (chunk in transfer.chunks) {
-            System.arraycopy(chunk, 0, all, offset, chunk.size)
-            offset += chunk.size
-        }
-        val ts = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date())
-        val safeName = transfer.name.replace(Regex("[^A-Za-z0-9._-]"), "_")
-        val outName = "${ts}_$safeName"
-        val saved = try {
-            val downloads = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
-            if (!downloads.exists()) downloads.mkdirs()
-            val outFile = File(downloads, outName)
-            FileOutputStream(outFile).use { it.write(all) }
-            outFile.absolutePath
-        } catch (_: IOException) {
-            try {
-                val outFile = File(filesDir, outName)
-                FileOutputStream(outFile).use { it.write(all) }
-                outFile.absolutePath
-            } catch (_: IOException) { null }
-        }
         sendChatJsonTo(transfer.fromPeerId, JSONObject().put("type", "file-complete").put("id", transfer.id))
         if (activeIncomingByPeer[transfer.fromPeerId] == transfer.id) {
             activeIncomingByPeer.remove(transfer.fromPeerId)
         }
         incomingFiles.remove(transfer.id)
-        // Render in chat — if image, show inline
-        if (transfer.type.startsWith("image/")) {
-            val bmp = BitmapFactory.decodeByteArray(all, 0, all.size)
-            if (bmp != null) {
-                appendChatFileImage(transfer.fromUsername ?: "Peer", transfer.name, bmp, incoming = true, bytes = all, mimeType = transfer.type)
-            } else {
-                appendChatText(transfer.fromUsername ?: "Peer",
-                    "📎 Received ${transfer.name} → ${saved ?: "(failed to save)"}", incoming = true)
+
+        val chunks = transfer.chunks.toList()
+        val receivedBytes = transfer.received.toInt()
+        val ts = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date())
+        val safeName = transfer.name.replace(Regex("[^A-Za-z0-9._-]"), "_")
+        val outName = "${ts}_$safeName"
+
+        Thread {
+            val all = ByteArray(receivedBytes)
+            var offset = 0
+            for (chunk in chunks) {
+                System.arraycopy(chunk, 0, all, offset, chunk.size)
+                offset += chunk.size
             }
-        } else {
-            appendChatText(transfer.fromUsername ?: "Peer",
-                "📎 Received ${transfer.name} → ${saved ?: "(failed to save)"}", incoming = true)
+            val saved = saveBytesToDownloads(all, outName, transfer.type)
+            val bmp = if (transfer.type.startsWith("image/")) {
+                decodeSampledBitmap(all, 1024, 1024)
+            } else null
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                if (bmp != null) {
+                    appendChatFileImage(transfer.fromUsername ?: "Peer", transfer.name, bmp, incoming = true, bytes = all, mimeType = transfer.type)
+                } else {
+                    appendChatText(
+                        transfer.fromUsername ?: "Peer",
+                        "📎 Received ${transfer.name} → ${saved ?: "(failed to save)"}",
+                        incoming = true
+                    )
+                }
+                Toast.makeText(this, "Received ${transfer.name}", Toast.LENGTH_SHORT).show()
+            }
+        }.start()
+    }
+
+    private fun decodeSampledBitmap(bytes: ByteArray, reqW: Int, reqH: Int): Bitmap? {
+        return try {
+            val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+            var inSample = 1
+            while (opts.outWidth / inSample > reqW * 2 || opts.outHeight / inSample > reqH * 2) {
+                inSample *= 2
+            }
+            BitmapFactory.decodeByteArray(
+                bytes, 0, bytes.size,
+                BitmapFactory.Options().apply { inSampleSize = inSample }
+            )
+        } catch (_: Throwable) {
+            null
         }
-        Toast.makeText(this, "Received ${transfer.name}", Toast.LENGTH_SHORT).show()
     }
 
     private fun formatBytes(bytes: Long): String {
@@ -2673,6 +2795,11 @@ class NativeCallActivity : Activity(),
             }
             window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             NativeCallService.stop(this)
+            // Re-arm the incoming-call listener. onStop() only releases it when
+            // no call is active, so a call that ends while the app stays in the
+            // foreground would otherwise leave the watcher silent until the next
+            // background/foreground cycle.
+            NativeIncomingCallListener.setAppForeground(this, false)
             updateProximitySensorState()
         }
     }
@@ -2694,7 +2821,7 @@ class NativeCallActivity : Activity(),
         val username = intent.getStringExtra(EXTRA_USERNAME).orEmpty()
         if (username.isNotBlank()) usernameInput.setText(username)
         if (room.isNotBlank()) roomInput.setText(room)
-        if (username.isNotBlank() && room.isNotBlank() && intent.getBooleanExtra(EXTRA_AUTO_JOIN, false) == true) {
+        if (username.isNotBlank() && room.isNotBlank() && intent.getBooleanExtra(EXTRA_AUTO_JOIN, false)) {
             joinRoom()
         }
     }
@@ -2754,9 +2881,7 @@ class NativeCallActivity : Activity(),
             previousAudioMode = audioManager.mode
             previousSpeakerphoneOn = audioManager.isSpeakerphoneOn
             audioRoutingConfigured = true
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                try { audioManager.registerAudioDeviceCallback(audioDeviceCallback, Handler(Looper.getMainLooper())) } catch (_: Throwable) {}
-            }
+            try { audioManager.registerAudioDeviceCallback(audioDeviceCallback, Handler(Looper.getMainLooper())) } catch (_: Throwable) {}
         }
         volumeControlStream = AudioManager.STREAM_VOICE_CALL
         preferSpeakerphoneWhenNoExternal = defaultSpeakerphone
@@ -2792,21 +2917,19 @@ class NativeCallActivity : Activity(),
             } else if (speakerphoneEnabled) {
                 try { audioManager.clearCommunicationDevice() } catch (_: Throwable) {}
             }
-        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+        } else {
             // Pre-S fallback: no setCommunicationDevice; the preferred device on
             // the WebRTC track plus the legacy speaker flag are all we have.
             rtc?.setPreferredOutputDevice(externalRoute)
+            try { audioManager.isSpeakerphoneOn = externalRoute == null && speakerphoneEnabled } catch (_: Throwable) {}
         }
-        try { audioManager.isSpeakerphoneOn = externalRoute == null && speakerphoneEnabled } catch (_: Throwable) {}
     }
 
     private fun resetCallAudioRouting() {
         if (!audioRoutingConfigured) return
         val audioManager = getSystemService(AudioManager::class.java)
         if (audioManager != null) {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                try { audioManager.unregisterAudioDeviceCallback(audioDeviceCallback) } catch (_: Throwable) {}
-            }
+            try { audioManager.unregisterAudioDeviceCallback(audioDeviceCallback) } catch (_: Throwable) {}
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 try { audioManager.clearCommunicationDevice() } catch (_: Throwable) {}
             }
@@ -2883,15 +3006,15 @@ class NativeCallActivity : Activity(),
     private fun preferredExternalAudioRoute(audioManager: AudioManager): AudioDeviceInfo? {
         val devices = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             audioManager.availableCommunicationDevices
-        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS).toList()
         } else {
-            emptyList()
+            audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS).toList()
         }
         return devices.firstOrNull { isExternalAudioRoute(it.type) }
     }
 
     private fun isExternalAudioRoute(type: Int): Boolean {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && type == AudioDeviceInfo.TYPE_BLE_HEADSET) return true
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && type == AudioDeviceInfo.TYPE_HEARING_AID) return true
         return type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
             type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
             type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
@@ -3111,7 +3234,7 @@ class ApkCacheProvider : ContentProvider() {
         val file = File(File(ctx.cacheDir, "updates"), segments[1])
         val root = File(ctx.cacheDir, "updates").canonicalFile
         val canonical = file.canonicalFile
-        if (!canonical.path.startsWith(root.path)) throw FileNotFoundException(uri.toString())
+        if (!canonical.path.startsWith(root.path + File.separator)) throw FileNotFoundException(uri.toString())
         return canonical
     }
 }

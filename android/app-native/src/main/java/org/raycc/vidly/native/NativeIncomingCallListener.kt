@@ -82,6 +82,7 @@ class NativeIncomingCallListener : Service() {
         handler.removeCallbacksAndMessages(null)
         webSocket?.close(1000, "service destroyed")
         webSocket = null
+        client.dispatcher.executorService.shutdown()
         super.onDestroy()
     }
 
@@ -90,24 +91,40 @@ class NativeIncomingCallListener : Service() {
     private fun connect() {
         if (intentionalStop || roomId.isBlank() || username.isBlank()) return
         handler.removeCallbacks(reconnectRunnable)
-        webSocket?.cancel()
+        val previous = webSocket
+        webSocket = null
+        previous?.cancel()
         val request = Request.Builder().url(SIGNALING_URL).build()
         webSocket = client.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
-                reconnectMs = 1_000L
-                joinRoom()
+                handler.post {
+                    if (this@NativeIncomingCallListener.webSocket !== webSocket) return@post
+                    reconnectMs = 1_000L
+                    joinRoom()
+                }
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
-                handleMessage(text)
+                handler.post {
+                    if (this@NativeIncomingCallListener.webSocket !== webSocket) return@post
+                    handleMessage(text)
+                }
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                if (!intentionalStop) connectSoon(reconnectMs)
+                handler.post {
+                    if (this@NativeIncomingCallListener.webSocket !== webSocket) return@post
+                    this@NativeIncomingCallListener.webSocket = null
+                    if (!intentionalStop) connectSoon(reconnectMs)
+                }
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                if (!intentionalStop) connectSoon(reconnectMs)
+                handler.post {
+                    if (this@NativeIncomingCallListener.webSocket !== webSocket) return@post
+                    this@NativeIncomingCallListener.webSocket = null
+                    if (!intentionalStop) connectSoon(reconnectMs)
+                }
             }
         })
     }
@@ -115,7 +132,11 @@ class NativeIncomingCallListener : Service() {
     private fun connectSoon(delayMs: Long) {
         handler.removeCallbacks(reconnectRunnable)
         handler.postDelayed(reconnectRunnable, delayMs)
-        reconnectMs = min(reconnectMs * 2, 30_000L)
+        if (delayMs > 0L) {
+            reconnectMs = min(reconnectMs * 2, 30_000L)
+        } else {
+            reconnectMs = 1_000L
+        }
     }
 
     private fun joinRoom() {
@@ -191,7 +212,7 @@ class NativeIncomingCallListener : Service() {
         const val EXTRA_ROOM = "room"
         const val EXTRA_USERNAME = "username"
 
-        private const val SIGNALING_URL = "wss://voice.raycc.org"
+        private const val SIGNALING_URL = NativeSignalingClient.SIGNALING_URL
         private const val PREFS = "vidly_native"
         private const val KEY_ROOM = "room"
         private const val KEY_USERNAME = "username"
