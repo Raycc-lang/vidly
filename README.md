@@ -21,23 +21,33 @@ Then open `http://localhost:3000`.
 
 ## Environment variables
 
-| Var        | Default | Notes |
-|------------|---------|-------|
-| `PORT`     | `3000`  | HTTP + WebSocket port |
-| `TURN_URL` | (none)  | Single‑URL TURN configuration. Format: `turn:HOST:PORT?username=USER&credential=PASS`. The client also auto-derives a `turns:` (TLS) variant. |
+| Var                           | Default                               | Notes |
+|-------------------------------|---------------------------------------|-------|
+| `PORT`                        | `3000`                                | HTTP + WebSocket port |
+| `TURN_KEY_ID`                 | (none)                                | Cloudflare Realtime TURN key ID (minted via `/turn-credentials`) |
+| `TURN_KEY_SECRET`             | (none)                                | Cloudflare Realtime TURN API token |
+| `TURN_CREDENTIAL_TTL_SECONDS` | `86400`                               | Lifetime of minted TURN credentials |
+| `WS_REJOIN_GRACE_MS`          | `180000`                              | Rejoin grace period keyed by `clientId` |
+| `WS_PING_INTERVAL_MS`         | `25000`                               | Server WebSocket ping interval |
+| `GIPHY_API_KEY`               | (none)                                | Server-side key for `/giphy` proxy. **No default**: unset returns 503 and clients show "No results". Free key from https://developers.giphy.com/dashboard/ |
+| `CALL_SESSION_RETENTION_DAYS` | `30`                                  | Retention for `call-reports/sessions/*.jsonl` (`0` = keep forever) |
+| `ANDROID_VERSION_CODE`        | `1`                                   | Advertised by `/version` for Android self-update |
+| `ANDROID_VERSION_NAME`        | `1.0`                                 | Advertised by `/version` |
+| `ANDROID_APK_URL`             | `https://voice.raycc.org/vidly-native.apk` | APK download URL advertised by `/version` |
 
 Example:
 
 ```bash
-TURN_URL='turn:turn.example.com:3478?username=demo&credential=secret' \
+TURN_KEY_ID='your-cf-key-id' \
+TURN_KEY_SECRET='your-cf-secret' \
 PORT=3000 node server.js
 ```
 
 ## Behind nginx
 
 The app listens on plain HTTP and serves both the static SPA and the WebSocket
-on the same port. Terminate TLS at nginx and proxy everything (including the
-WebSocket upgrade) to it:
+signaling endpoint on the same port. Terminate TLS at nginx and proxy HTTP +
+the `/ws` WebSocket upgrade to it:
 
 ```nginx
 server {
@@ -46,6 +56,18 @@ server {
 
     # ... ssl_certificate / ssl_certificate_key ...
 
+    location /ws {
+        proxy_pass http://127.0.0.1:3000;
+        proxy_http_version 1.1;
+        proxy_set_header Host              $host;
+        proxy_set_header X-Real-IP         $remote_addr;
+        proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header Upgrade           $http_upgrade;
+        proxy_set_header Connection        "upgrade";
+        proxy_read_timeout 3600s;
+    }
+
     location / {
         proxy_pass http://127.0.0.1:3000;
         proxy_http_version 1.1;
@@ -53,11 +75,6 @@ server {
         proxy_set_header X-Real-IP         $remote_addr;
         proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto $scheme;
-
-        # WebSocket upgrade
-        proxy_set_header Upgrade           $http_upgrade;
-        proxy_set_header Connection        "upgrade";
-        proxy_read_timeout 3600s;
     }
 }
 ```
@@ -66,25 +83,37 @@ server {
 
 - `GET /` — landing page (create / join a room)
 - `GET /room/<id>` — call page, auto-joins the room
-- `GET /turn-credentials` — time-limited TURN ICE config: `{ urls, username, credential, ttl, expires }`
+- `GET /turn-credentials` — Cloudflare Realtime TURN ICE config passthrough: `{ iceServers: [...] }` (503 when unconfigured)
+- `GET /version` — Android app version metadata (`{ versionCode, versionName, apkUrl }`)
+- `GET /giphy` — GIPHY trending / search proxy (`?q=...`)
+- `POST /crash` — Android crash report upload (`crash-logs/`)
+- `POST /call-report` — web call telemetry snapshot / periodic session chunk (`call-reports/`)
 - `GET /<file>` — static asset from `public/`
-- `WS /*` — signaling (any path; nginx upgrade above covers it)
+- `WS /ws` — WebSocket signaling
 
 ## Signaling protocol
 
 Server → client:
 
 - `{ type: "welcome", peerId }`
-- `{ type: "joined", roomId, peers: [peerId, ...] }`
-- `{ type: "peer-joined", peerId }`
-- `{ type: "peer-left", peerId }`
+- `{ type: "joined", roomId, peerId, peers: [{ peerId, username }, ...], resumed }`
+- `{ type: "peer-joined", peerId, username }`
+- `{ type: "peer-resumed", peerId, username }`
+- `{ type: "peer-left", peerId, username }`
 - `{ type: "signal", from, payload }` — payload contains `description` or `candidate`
+- `{ type: "signal-undeliverable", to }` — nack when target seat is gone or in grace period
 - `{ type: "room-full" }`
+- `{ type: "username-taken", username }`
+- `{ type: "watching", roomId }` — ack for background room watcher (Android incoming-call listener)
+- `{ type: "pong", ts }`
 
 Client → server:
 
-- `{ type: "join", roomId }`
+- `{ type: "set-username", username }`
+- `{ type: "join", roomId, username, clientId, pageSessionId }`
+- `{ type: "watch", roomId }` — observe `peer-joined`/`peer-left` without occupying a room seat
 - `{ type: "signal", to, payload }`
+- `{ type: "ping" }`
 - `{ type: "leave" }`
 
 The **joining peer** creates offers to existing peers (impolite side of perfect
